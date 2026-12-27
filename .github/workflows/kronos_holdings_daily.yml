@@ -2,7 +2,7 @@ name: Kronos US Holdings Daily Report
 
 on:
   schedule:
-    - cron: "0 22 * * 1-5"   # UTC 22:00（约美东 17:00 收盘后；新加坡时间为次日 06:00）
+    - cron: "0 22 * * 1-5"   # UTC 22:00（约新加坡时间次日 06:00，美股收盘后）
   workflow_dispatch:
     inputs:
       tickers:
@@ -22,20 +22,21 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/shiyu-coder/Kronos.git /tmp/Kronos
           pip install -q -r /tmp/Kronos/requirements.txt
-          pip install -q yfinance pandas_market_calendars requests
-      - name: Run Kronos multi-ticker report
+          pip install -q yfinance pandas_market_calendars
+      - name: Run Kronos report & send to Gmail
         env:
           PYTHONPATH: /tmp/Kronos
           INPUT_TICKERS: ${{ inputs.tickers }}
           SECRET_HOLDINGS: ${{ secrets.HOLDINGS }}
-          WEBHOOK_URL: ${{ secrets.REPORT_WEBHOOK_URL }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
         run: |
           python - <<'EOF'
           import datetime as dt
           import os
-          import numpy as np
+          import smtplib
+          from email.mime.text import MIMEText
           import pandas as pd
-          import requests
           import yfinance as yf
           import pandas_market_calendars as mcal
           from model import Kronos, KronosTokenizer, KronosPredictor
@@ -50,7 +51,8 @@ jobs:
           model = Kronos.from_pretrained("NeoQuasar/Kronos-small")
           predictor = KronosPredictor(model, tokenizer, device="cpu", max_context=512)
 
-          lines = [f"# Kronos 美股持仓预测日报（{dt.date.today().isoformat()}）", ""]
+          today = dt.date.today().isoformat()
+          lines = [f"Kronos 美股持仓预测日报 ({today})", ""]
 
           for ticker in tickers:
               df = yf.download(ticker, period="1y", interval="1d", auto_adjust=False, progress=False)
@@ -90,19 +92,31 @@ jobs:
               last_close = float(x_df["close"].iloc[-1])
               pred_close = float(preds["close"].iloc[-1])
               pct = (pred_close / last_close - 1.0) * 100
-              lines.append(f"- **{ticker}**: 最新 `${last_close:.2f}` → 5日预测 `${pred_close:.2f}`（`{pct:+.2f}%`）")
+              lines.append(f"- {ticker}: 最新 ${last_close:.2f} -> 5日预测 ${pred_close:.2f} ({pct:+.2f}%)")
 
           lines.append("")
-          lines.append("> 仅作量价概率参考；财报日前后与宏观数据日需人工屏蔽。")
+          lines.append("提示：仅作量价概率参考；财报日前后与宏观数据日需人工屏蔽。")
           report = "\n".join(lines)
           print(report)
 
           with open("kronos_report.md", "w", encoding="utf-8") as f:
               f.write(report)
 
-          webhook = os.getenv("WEBHOOK_URL", "").strip()
-          if webhook:
-              requests.post(webhook, json={"text": report}, timeout=15).raise_for_status()
+          gmail_user = os.getenv("GMAIL_USER", "").strip()
+          gmail_pass = os.getenv("GMAIL_APP_PASSWORD", "").strip()
+          if not gmail_user or not gmail_pass:
+              raise RuntimeError("请先在 GitHub Secrets 中配置 GMAIL_USER 和 GMAIL_APP_PASSWORD")
+
+          msg = MIMEText(report, "plain", "utf-8")
+          msg["Subject"] = f"Kronos 美股持仓日报 ({today})"
+          msg["From"] = gmail_user
+          msg["To"] = gmail_user
+
+          with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
+              server.login(gmail_user, gmail_pass)
+              server.sendmail(gmail_user, [gmail_user], msg.as_string())
+          print(f"Email sent successfully to {gmail_user}")
+          EOF
       - name: Upload report artifact
         uses: actions/upload-artifact@v4
         with:
