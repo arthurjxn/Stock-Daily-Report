@@ -44,10 +44,14 @@ jobs:
           raw = os.getenv("SECRET_HOLDINGS") or os.getenv("INPUT_TICKERS") or "UNH,GOOG,MCD,COHR,ASTH,POET,MIRM,HRL,NVO,IREN,FN,VSH"
           tickers = [t.strip().upper() for t in raw.split(",") if t.strip()]
 
-          lookback, pred_len, sample_count = 120, 5, 5
+          lookback = 252
+          horizons = [3, 7, 14]
+          pred_len = max(horizons)
+          sample_count = 5
           nyse = mcal.get_calendar("NYSE")
 
           tokenizer = KronosTokenizer.from_pretrained("NeoQuasar/Kronos-Tokenizer-base")
+          # 如 CPU 运行时间充裕且不超时，可尝试切到 NeoQuasar/Kronos-base
           model = Kronos.from_pretrained("NeoQuasar/Kronos-small")
           predictor = KronosPredictor(model, tokenizer, device="cpu", max_context=512)
 
@@ -55,7 +59,7 @@ jobs:
           lines = [f"Kronos 美股持仓预测日报 ({today})", ""]
 
           for ticker in tickers:
-              df = yf.download(ticker, period="1y", interval="1d", auto_adjust=False, progress=False)
+              df = yf.download(ticker, period="2y", interval="1d", auto_adjust=False, progress=False)
               if isinstance(df.columns, pd.MultiIndex):
                   df.columns = df.columns.get_level_values(0)
               df = df.reset_index().dropna(subset=["Close"])
@@ -70,12 +74,13 @@ jobs:
               })
               df_input["amount"] = df_input["close"] * df_input["volume"]
 
-              x_df = df_input.iloc[-lookback:][["open", "high", "low", "close", "volume", "amount"]].reset_index(drop=True)
-              x_ts = pd.Series(df_input.iloc[-lookback:]["timestamps"].values)
+              use_len = min(lookback, len(df_input))
+              x_df = df_input.iloc[-use_len:][["open", "high", "low", "close", "volume", "amount"]].reset_index(drop=True)
+              x_ts = pd.Series(df_input.iloc[-use_len:]["timestamps"].values)
 
               sched = nyse.schedule(
                   start_date=(x_ts.iloc[-1] + pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
-                  end_date=(x_ts.iloc[-1] + pd.Timedelta(days=25)).strftime("%Y-%m-%d"),
+                  end_date=(x_ts.iloc[-1] + pd.Timedelta(days=40)).strftime("%Y-%m-%d"),
               )
               y_ts = pd.Series(pd.to_datetime(sched.index[:pred_len]))
 
@@ -84,22 +89,26 @@ jobs:
                   x_timestamp=x_ts,
                   y_timestamp=y_ts,
                   pred_len=pred_len,
-                  T=0.8,
+                  T=0.75,
                   top_p=0.9,
                   sample_count=sample_count,
               )
 
               last_close = float(x_df["close"].iloc[-1])
-              pred_close = float(preds["close"].iloc[-1])
-              pct = (pred_close / last_close - 1.0) * 100
-              lines.append(f"- {ticker}: 最新 ${last_close:.2f} -> 5日预测 ${pred_close:.2f} ({pct:+.2f}%)")
+              parts = []
+              for h in horizons:
+                  idx = min(h - 1, len(preds) - 1)
+                  p_close = float(preds["close"].iloc[idx])
+                  pct = (p_close / last_close - 1.0) * 100
+                  parts.append(f"{h}日 ${p_close:.2f} ({pct:+.2f}%)")
+
+              lines.append(f"- {ticker} (${last_close:.2f}): " + " | ".join(parts))
 
           lines.append("")
-          lines.append("提示：仅作量价概率参考；财报日前后与宏观数据日需人工屏蔽。")
+          lines.append("提示：仅作量价参考，3/7/14日窗口仍受财报与宏观事件影响，需人工屏蔽。")
           report = "\n".join(lines)
           print(report)
 
-          # 先落盘，确保即使 Gmail 断连也能从 Artifacts 下载报告
           with open("kronos_report.md", "w", encoding="utf-8") as f:
               f.write(report)
 
@@ -109,7 +118,7 @@ jobs:
               print("跳过发信：未配置 GMAIL_USER 或 GMAIL_APP_PASSWORD")
           else:
               msg = MIMEText(report, "plain", "utf-8")
-              msg["Subject"] = f"Kronos 美股持仓日报 ({today})"
+              msg["Subject"] = f"Kronos 美股持仓日报 3/7/14日 ({today})"
               msg["From"] = gmail_user
               msg["To"] = gmail_user
 
@@ -119,11 +128,8 @@ jobs:
                       server.login(gmail_user, gmail_pass)
                       server.sendmail(gmail_user, [gmail_user], msg.as_string())
                   print(f"Email sent successfully to {gmail_user}")
-              except smtplib.SMTPAuthenticationError as e:
-                  print(f"Gmail 认证失败（检查应用专用密码/两步验证）: {e}")
-                  raise
-              except smtplib.SMTPServerDisconnected as e:
-                  print(f"Gmail 连接在登录阶段被断开（常见为密码无效或风控拦截）: {e}")
+              except Exception as e:
+                  print(f"Gmail 发送失败: {e}")
                   raise
           EOF
       - name: Upload report artifact
