@@ -15,3 +15,7 @@ jobs:
         run: |
           pip install -q yfinance pandas
           python -c "import yfinance as yf; df = yf.download('AAPL', period='5d', progress=False); print(df.tail(2))"
+      - name: Run baseline US stock check
+        run: |
+          pip install -q yfinance pandas numpy
+          python predict_once.py
