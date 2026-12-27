@@ -15,8 +15,8 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/shiyu-coder/Kronos.git /tmp/Kronos
           pip install -q -r /tmp/Kronos/requirements.txt
-          pip install -q yfinance pandas_market_calendars
-       - name: Run Kronos-small prediction on AAPL
+          pip install -q yfinance pandas_market_calendars safetensors
+      - name: Run Kronos-small prediction on AAPL
         env:
           PYTHONPATH: /tmp/Kronos
         run: |
@@ -25,26 +25,25 @@ jobs:
           import json
           import numpy as np
           import pandas as pd
+          import torch
           import yfinance as yf
           import pandas_market_calendars as mcal
           from huggingface_hub import hf_hub_download, list_repo_files
+          from safetensors.torch import load_file
           from model import Kronos, KronosTokenizer, KronosPredictor
 
           def load_compatible(cls, repo_id: str):
-              # 1. 优先尝试原厂加载
               try:
                   return cls.from_pretrained(repo_id)
               except TypeError:
                   pass
 
-              # 2. 读取仓库文件，兼容不同版本的 config.json / 权重文件名
               files = list_repo_files(repo_id)
               cfg = {}
               if "config.json" in files:
                   with open(hf_hub_download(repo_id, "config.json"), "r", encoding="utf-8") as f:
                       cfg = json.load(f)
 
-              # 若 config 把参数包在嵌套字段里，尝试拍平/提取
               for key in ("model_config", "tokenizer_config", "arch", "params"):
                   if isinstance(cfg.get(key), dict):
                       merged = dict(cfg[key])
@@ -67,7 +66,6 @@ jobs:
 
               obj = cls(**init_kwargs)
 
-              # 3. 找权重文件并加载
               weight_candidates = [
                   "model.safetensors",
                   "pytorch_model.bin",
@@ -80,10 +78,8 @@ jobs:
                       continue
                   wpath = hf_hub_download(repo_id, wf)
                   if wf.endswith(".safetensors"):
-                      from safetensors.torch import load_file
                       state = load_file(wpath)
                   else:
-                      import torch
                       state = torch.load(wpath, map_location="cpu")
                       if isinstance(state, dict) and "state_dict" in state:
                           state = state["state_dict"]
