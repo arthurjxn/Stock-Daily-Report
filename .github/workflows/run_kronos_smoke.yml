@@ -66,9 +66,19 @@ jobs:
               top_p=0.9,
               sample_count=5,
           )
+
           last_close = float(x_df["close"].iloc[-1])
-          finals = np.array([float(p["close"].iloc[-1]) for p in preds])
-          print(f"AAPL 最新收盘: ${last_close:.2f}")
-          print(f"5日采样中位数: ${np.median(finals):.2f} ({(np.median(finals)/last_close-1)*100:+.2f}%)")
-          print(f"5日采样区间: ${np.min(finals):.2f} ~ ${np.max(finals):.2f}")
+
+          if isinstance(preds, pd.DataFrame):
+              pred_close = float(preds["close"].iloc[-1])
+              print(f"AAPL 最新收盘: ${last_close:.2f}")
+              print(f"5日预测收盘: ${pred_close:.2f} ({(pred_close/last_close-1)*100:+.2f}%)")
+              print(preds[["close"]].tail(pred_len))
+          elif isinstance(preds, (list, tuple)):
+              finals = np.array([float(p["close"].iloc[-1]) for p in preds])
+              print(f"AAPL 最新收盘: ${last_close:.2f}")
+              print(f"5日采样中位数: ${np.median(finals):.2f} ({(np.median(finals)/last_close-1)*100:+.2f}%)")
+              print(f"5日采样区间: ${np.min(finals):.2f} ~ ${np.max(finals):.2f}")
+          else:
+              print("返回类型:", type(preds), preds)
           EOF
