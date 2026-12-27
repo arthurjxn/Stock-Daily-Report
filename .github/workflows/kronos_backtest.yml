@@ -7,19 +7,27 @@ on:
         description: "美股代码（逗号分隔）"
         required: false
         default: "UNH,GOOG,MCD,COHR,ASTH,POET,MIRM,HRL,NVO,IREN,FN,VSH"
+      model_repo:
+        description: "Kronos 模型仓库（默认切到 base）"
+        required: false
+        default: "NeoQuasar/Kronos-base"
       step_days:
-        description: "历史回测步长（交易日，建议 10 控制 CPU 时长）"
+        description: "历史回测步长（交易日）"
         required: false
         default: "10"
       max_cutoffs:
         description: "每只股票最多评估几个历史切点"
+        required: false
+        default: "6"
+      sample_count:
+        description: "每个切点多路径采样数（取中位数）"
         required: false
         default: "10"
 
 jobs:
   backtest:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -30,13 +38,15 @@ jobs:
           git clone --depth 1 https://github.com/shiyu-coder/Kronos.git /tmp/Kronos
           pip install -q -r /tmp/Kronos/requirements.txt
           pip install -q yfinance pandas_market_calendars
-      - name: Run rolling backtest
+      - name: Run rolling backtest (base + multi-path median + dual baseline)
         env:
           PYTHONPATH: /tmp/Kronos
           INPUT_TICKERS: ${{ inputs.tickers }}
           SECRET_HOLDINGS: ${{ secrets.HOLDINGS }}
+          MODEL_REPO: ${{ inputs.model_repo }}
           STEP_DAYS: ${{ inputs.step_days }}
           MAX_CUTOFFS: ${{ inputs.max_cutoffs }}
+          SAMPLE_COUNT: ${{ inputs.sample_count }}
         run: |
           python - <<'EOF'
           import os
@@ -47,15 +57,25 @@ jobs:
 
           raw = os.getenv("SECRET_HOLDINGS") or os.getenv("INPUT_TICKERS") or "UNH,GOOG,MCD,COHR,ASTH,POET,MIRM,HRL,NVO,IREN,FN,VSH"
           tickers = [t.strip().upper() for t in raw.split(",") if t.strip()]
+          model_repo = (os.getenv("MODEL_REPO") or "NeoQuasar/Kronos-base").strip()
           step_days = max(1, int(os.getenv("STEP_DAYS", "10")))
-          max_cutoffs = max(1, int(os.getenv("MAX_CUTOFFS", "10")))
+          max_cutoffs = max(1, int(os.getenv("MAX_CUTOFFS", "6")))
+          sample_count = max(1, int(os.getenv("SAMPLE_COUNT", "10")))
 
           lookback = 200
           horizons = [3, 7, 14]
           pred_len = max(horizons)
 
+          def extract_median_close(preds, horizon_idx: int) -> float:
+              if isinstance(preds, pd.DataFrame):
+                  return float(preds["close"].iloc[horizon_idx])
+              if isinstance(preds, (list, tuple)) and len(preds) > 0:
+                  vals = [float(p["close"].iloc[horizon_idx]) for p in preds]
+                  return float(np.median(vals))
+              raise TypeError(f"Unsupported prediction output type: {type(preds)}")
+
           tokenizer = KronosTokenizer.from_pretrained("NeoQuasar/Kronos-Tokenizer-base")
-          model = Kronos.from_pretrained("NeoQuasar/Kronos-small")
+          model = Kronos.from_pretrained(model_repo)
           predictor = KronosPredictor(model, tokenizer, device="cpu", max_context=512)
 
           detail_rows = []
@@ -66,7 +86,7 @@ jobs:
               if isinstance(df.columns, pd.MultiIndex):
                   df.columns = df.columns.get_level_values(0)
               df = df.reset_index().dropna(subset=["Close"]).reset_index(drop=True)
-              if len(df) < lookback + pred_len + 20:
+              if len(df) < lookback + pred_len + 25:
                   continue
 
               df_input = pd.DataFrame({
@@ -84,7 +104,9 @@ jobs:
               cutoff_indices = list(reversed(candidate_indices[:max_cutoffs]))
 
               for h in horizons:
-                  dir_hits, pred_errs, base_errs = [], [], []
+                  dir_hits, mom_dir_hits = [], []
+                  pred_errs, hold_errs, mom_errs = [], [], []
+
                   for idx in cutoff_indices:
                       x_slice = df_input.iloc[idx - lookback + 1 : idx + 1].reset_index(drop=True)
                       y_slice = df_input.iloc[idx + 1 : idx + 1 + pred_len].reset_index(drop=True)
@@ -100,42 +122,64 @@ jobs:
                           pred_len=pred_len,
                           T=0.75,
                           top_p=0.9,
-                          sample_count=1,
+                          sample_count=sample_count,
                       )
 
                       base_close = float(x_slice["close"].iloc[-1])
+                      past_close = float(x_slice["close"].iloc[-1 - min(h, len(x_slice) - 1)])
                       actual_close = float(y_slice["close"].iloc[h - 1])
-                      pred_close = float(preds["close"].iloc[h - 1])
+                      pred_close = extract_median_close(preds, h - 1)
+
+                      # 动量延续基线：延续过去 h 日收益率
+                      mom_ret = (base_close / past_close - 1.0) if past_close > 0 else 0.0
+                      mom_close = base_close * (1.0 + mom_ret)
 
                       actual_ret = actual_close / base_close - 1.0
                       pred_ret = pred_close / base_close - 1.0
 
                       if actual_ret != 0:
                           dir_hits.append(1.0 if np.sign(pred_ret) == np.sign(actual_ret) else 0.0)
-                      pred_errs.append(abs(pred_close - actual_close) / base_close)
-                      base_errs.append(abs(actual_close - base_close) / base_close)
+                          mom_dir_hits.append(1.0 if np.sign(mom_ret) == np.sign(actual_ret) else 0.0)
+
+                      pred_err = abs(pred_close - actual_close) / base_close
+                      hold_err = abs(actual_close - base_close) / base_close
+                      mom_err = abs(mom_close - actual_close) / base_close
+
+                      pred_errs.append(pred_err)
+                      hold_errs.append(hold_err)
+                      mom_errs.append(mom_err)
 
                       detail_rows.append({
                           "ticker": ticker,
                           "cutoff": str(x_slice["timestamps"].iloc[-1].date()),
                           "horizon": h,
                           "base_close": round(base_close, 2),
-                          "pred_close": round(pred_close, 2),
+                          "pred_med_close": round(pred_close, 2),
+                          "mom_close": round(mom_close, 2),
                           "actual_close": round(actual_close, 2),
                           "pred_ret_%": round(pred_ret * 100, 2),
+                          "mom_ret_%": round(mom_ret * 100, 2),
                           "actual_ret_%": round(actual_ret * 100, 2),
                       })
 
                   mae_pred = float(np.mean(pred_errs)) * 100
-                  mae_base = float(np.mean(base_errs)) * 100
+                  mae_hold = float(np.mean(hold_errs)) * 100
+                  mae_mom = float(np.mean(mom_errs)) * 100
+
                   summary_rows.append({
                       "ticker": ticker,
+                      "model": model_repo,
                       "horizon": h,
                       "n": len(cutoff_indices),
+                      "samples": sample_count,
                       "hit_rate_%": round(float(np.mean(dir_hits)) * 100, 1) if dir_hits else np.nan,
+                      "mom_hit_rate_%": round(float(np.mean(mom_dir_hits)) * 100, 1) if mom_dir_hits else np.nan,
                       "mae_pred_%": round(mae_pred, 2),
-                      "mae_hold_last_%": round(mae_base, 2),
-                      "beats_hold_last": mae_pred < mae_base,
+                      "mae_hold_last_%": round(mae_hold, 2),
+                      "mae_momentum_%": round(mae_mom, 2),
+                      "beats_hold_last": mae_pred < mae_hold,
+                      "beats_momentum": mae_pred < mae_mom,
+                      "beats_both": (mae_pred < mae_hold) and (mae_pred < mae_mom),
                   })
 
           sum_df = pd.DataFrame(summary_rows)
@@ -143,27 +187,30 @@ jobs:
           sum_df.to_csv("backtest_summary.csv", index=False)
           det_df.to_csv("backtest_details.csv", index=False)
 
-          lines = ["# Kronos 持仓历史滚动回测汇总", ""]
+          lines = [f"# Kronos 持仓历史滚动回测汇总（{model_repo}，采样 {sample_count} 条中位数）", ""]
           if not sum_df.empty:
               agg = sum_df.groupby("horizon", as_index=False).agg(
                   avg_hit_rate=("hit_rate_%", "mean"),
+                  avg_mom_hit=("mom_hit_rate_%", "mean"),
                   avg_mae_pred=("mae_pred_%", "mean"),
-                  avg_mae_hold_last=("mae_hold_last_%", "mean"),
-                  beat_ratio=("beats_hold_last", "mean"),
+                  avg_mae_hold=("mae_hold_last_%", "mean"),
+                  avg_mae_mom=("mae_momentum_%", "mean"),
+                  beat_both_ratio=("beats_both", "mean"),
               )
               lines.append("## 按周期总览")
               for _, r in agg.iterrows():
                   lines.append(
-                      f"- **{int(r['horizon'])}日**: 平均方向命中率 {r['avg_hit_rate']:.1f}% | "
-                      f"预测 MAE {r['avg_mae_pred']:.2f}% vs 维持现价 MAE {r['avg_mae_hold_last']:.2f}% | "
-                      f"跑赢现价基线比例 {r['beat_ratio']*100:.0f}%"
+                      f"- **{int(r['horizon'])}日**: 方向命中 {r['avg_hit_rate']:.1f}%（动量 {r['avg_mom_hit']:.1f}%） | "
+                      f"MAE {r['avg_mae_pred']:.2f}% vs 现价 {r['avg_mae_hold']:.2f}% / 动量 {r['avg_mae_mom']:.2f}% | "
+                      f"双杀基线比例 {r['beat_both_ratio']*100:.0f}%"
                   )
               lines.append("")
-              lines.append("## 分标的明细（节选）")
-              for _, r in sum_df.sort_values(["horizon", "hit_rate_%"], ascending=[True, False]).iterrows():
+              lines.append("## 分标的明细")
+              for _, r in sum_df.sort_values(["horizon", "mae_pred_%"], ascending=[True, True]).iterrows():
                   lines.append(
                       f"- {r['ticker']} ({int(r['horizon'])}日): 命中 {r['hit_rate_%']:.1f}% | "
-                      f"MAE {r['mae_pred_%']:.2f}% (基线 {r['mae_hold_last_%']:.2f}%)"
+                      f"MAE {r['mae_pred_%']:.2f}% (现价 {r['mae_hold_last_%']:.2f}% / 动量 {r['mae_momentum_%']:.2f}%) | "
+                      f"双杀={r['beats_both']}"
                   )
 
           report = "\n".join(lines)
