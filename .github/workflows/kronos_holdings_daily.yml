@@ -8,7 +8,7 @@ on:
       tickers:
         description: "美股代码（逗号分隔）"
         required: false
-        default: "AAPL,MSFT,NVDA,QQQ"
+        default: "UNH,GOOG,MCD,COHR,ASTH,POET,MIRM,HRL,NVO,IREN,FN,VSH"
 
 jobs:
   predict:
@@ -41,7 +41,7 @@ jobs:
           import pandas_market_calendars as mcal
           from model import Kronos, KronosTokenizer, KronosPredictor
 
-          raw = os.getenv("SECRET_HOLDINGS") or os.getenv("INPUT_TICKERS") or "AAPL,MSFT,NVDA,QQQ"
+          raw = os.getenv("SECRET_HOLDINGS") or os.getenv("INPUT_TICKERS") or "UNH,GOOG,MCD,COHR,ASTH,POET,MIRM,HRL,NVO,IREN,FN,VSH"
           tickers = [t.strip().upper() for t in raw.split(",") if t.strip()]
 
           lookback, pred_len, sample_count = 120, 5, 5
@@ -99,25 +99,35 @@ jobs:
           report = "\n".join(lines)
           print(report)
 
+          # 先落盘，确保即使 Gmail 断连也能从 Artifacts 下载报告
           with open("kronos_report.md", "w", encoding="utf-8") as f:
               f.write(report)
 
           gmail_user = os.getenv("GMAIL_USER", "").strip()
-          gmail_pass = os.getenv("GMAIL_APP_PASSWORD", "").strip()
+          gmail_pass = "".join(os.getenv("GMAIL_APP_PASSWORD", "").split())
           if not gmail_user or not gmail_pass:
-              raise RuntimeError("请先在 GitHub Secrets 中配置 GMAIL_USER 和 GMAIL_APP_PASSWORD")
+              print("跳过发信：未配置 GMAIL_USER 或 GMAIL_APP_PASSWORD")
+          else:
+              msg = MIMEText(report, "plain", "utf-8")
+              msg["Subject"] = f"Kronos 美股持仓日报 ({today})"
+              msg["From"] = gmail_user
+              msg["To"] = gmail_user
 
-          msg = MIMEText(report, "plain", "utf-8")
-          msg["Subject"] = f"Kronos 美股持仓日报 ({today})"
-          msg["From"] = gmail_user
-          msg["To"] = gmail_user
-
-          with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
-              server.login(gmail_user, gmail_pass)
-              server.sendmail(gmail_user, [gmail_user], msg.as_string())
-          print(f"Email sent successfully to {gmail_user}")
+              try:
+                  with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
+                      server.ehlo()
+                      server.login(gmail_user, gmail_pass)
+                      server.sendmail(gmail_user, [gmail_user], msg.as_string())
+                  print(f"Email sent successfully to {gmail_user}")
+              except smtplib.SMTPAuthenticationError as e:
+                  print(f"Gmail 认证失败（检查应用专用密码/两步验证）: {e}")
+                  raise
+              except smtplib.SMTPServerDisconnected as e:
+                  print(f"Gmail 连接在登录阶段被断开（常见为密码无效或风控拦截）: {e}")
+                  raise
           EOF
       - name: Upload report artifact
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: kronos-us-report
