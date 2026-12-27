@@ -1,0 +1,74 @@
+name: Kronos Small Smoke Test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Clone Kronos & install deps
+        run: |
+          git clone --depth 1 https://github.com/shiyu-coder/Kronos.git /tmp/Kronos
+          pip install -q -r /tmp/Kronos/requirements.txt
+          pip install -q yfinance pandas_market_calendars
+      - name: Run Kronos-small prediction on AAPL
+        env:
+          PYTHONPATH: /tmp/Kronos
+        run: |
+          python - <<'EOF'
+          import numpy as np
+          import pandas as pd
+          import yfinance as yf
+          import pandas_market_calendars as mcal
+          from model import Kronos, KronosTokenizer, KronosPredictor
+
+          df = yf.download("AAPL", period="1y", interval="1d", auto_adjust=False, progress=False)
+          if isinstance(df.columns, pd.MultiIndex):
+              df.columns = df.columns.get_level_values(0)
+          df = df.reset_index().dropna(subset=["Close"])
+
+          df_input = pd.DataFrame({
+              "timestamps": pd.to_datetime(df["Date"]),
+              "open": df["Open"].astype(float),
+              "high": df["High"].astype(float),
+              "low": df["Low"].astype(float),
+              "close": df["Close"].astype(float),
+              "volume": df["Volume"].astype(float),
+          })
+          df_input["amount"] = df_input["close"] * df_input["volume"]
+
+          lookback, pred_len = 120, 5
+          x_df = df_input.iloc[-lookback:][["open", "high", "low", "close", "volume", "amount"]].reset_index(drop=True)
+          x_ts = pd.Series(df_input.iloc[-lookback:]["timestamps"].values)
+
+          nyse = mcal.get_calendar("NYSE")
+          sched = nyse.schedule(
+              start_date=(x_ts.iloc[-1] + pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
+              end_date=(x_ts.iloc[-1] + pd.Timedelta(days=25)).strftime("%Y-%m-%d"),
+          )
+          y_ts = pd.Series(pd.to_datetime(sched.index[:pred_len]))
+
+          tokenizer = KronosTokenizer.from_pretrained("NeoQuasar/Kronos-Tokenizer-small")
+          model = Kronos.from_pretrained("NeoQuasar/Kronos-small")
+          predictor = KronosPredictor(model, tokenizer, device="cpu", max_context=512)
+
+          preds = predictor.predict(
+              df=x_df,
+              x_timestamp=x_ts,
+              y_timestamp=y_ts,
+              pred_len=pred_len,
+              T=0.8,
+              top_p=0.9,
+              sample_count=5,
+          )
+          last_close = float(x_df["close"].iloc[-1])
+          finals = np.array([float(p["close"].iloc[-1]) for p in preds])
+          print(f"AAPL 最新收盘: ${last_close:.2f}")
+          print(f"5日采样中位数: ${np.median(finals):.2f} ({(np.median(finals)/last_close-1)*100:+.2f}%)")
+          print(f"5日采样区间: ${np.min(finals):.2f} ~ ${np.max(finals):.2f}")
+          EOF
