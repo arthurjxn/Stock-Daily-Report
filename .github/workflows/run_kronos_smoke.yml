@@ -15,82 +15,17 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/shiyu-coder/Kronos.git /tmp/Kronos
           pip install -q -r /tmp/Kronos/requirements.txt
-          pip install -q yfinance pandas_market_calendars safetensors
+          pip install -q yfinance pandas_market_calendars
       - name: Run Kronos-small prediction on AAPL
         env:
           PYTHONPATH: /tmp/Kronos
         run: |
           python - <<'EOF'
-          import inspect
-          import json
           import numpy as np
           import pandas as pd
-          import torch
           import yfinance as yf
           import pandas_market_calendars as mcal
-          from huggingface_hub import hf_hub_download, list_repo_files
-          from safetensors.torch import load_file
           from model import Kronos, KronosTokenizer, KronosPredictor
-
-          def load_compatible(cls, repo_id: str):
-              try:
-                  return cls.from_pretrained(repo_id)
-              except TypeError:
-                  pass
-
-              files = list_repo_files(repo_id)
-              cfg = {}
-              if "config.json" in files:
-                  with open(hf_hub_download(repo_id, "config.json"), "r", encoding="utf-8") as f:
-                      cfg = json.load(f)
-
-              for key in ("model_config", "tokenizer_config", "arch", "params"):
-                  if isinstance(cfg.get(key), dict):
-                      merged = dict(cfg[key])
-                      merged.update({k: v for k, v in cfg.items() if k != key})
-                      cfg = merged
-                      break
-
-              sig = inspect.signature(cls.__init__)
-              valid_keys = {k for k in sig.parameters if k != "self"}
-              init_kwargs = {k: v for k, v in cfg.items() if k in valid_keys}
-
-              missing = [
-                  k for k, p in sig.parameters.items()
-                  if k != "self" and p.default is inspect.Parameter.empty and k not in init_kwargs
-              ]
-              if missing:
-                  raise RuntimeError(
-                      f"{cls.__name__} 仍缺参数: {missing}；仓库已有文件: {files}；config keys: {list(cfg.keys())}"
-                  )
-
-              obj = cls(**init_kwargs)
-
-              weight_candidates = [
-                  "model.safetensors",
-                  "pytorch_model.bin",
-                  "model.pt",
-              ] + [f for f in files if f.endswith((".safetensors", ".bin", ".pt", ".pth"))]
-
-              loaded = False
-              for wf in weight_candidates:
-                  if wf not in files:
-                      continue
-                  wpath = hf_hub_download(repo_id, wf)
-                  if wf.endswith(".safetensors"):
-                      state = load_file(wpath)
-                  else:
-                      state = torch.load(wpath, map_location="cpu")
-                      if isinstance(state, dict) and "state_dict" in state:
-                          state = state["state_dict"]
-                  obj.load_state_dict(state, strict=False)
-                  print(f"Loaded {repo_id} via {wf}")
-                  loaded = True
-                  break
-
-              if not loaded:
-                  raise RuntimeError(f"未在 {repo_id} 找到权重文件: {files}")
-              return obj
 
           df = yf.download("AAPL", period="1y", interval="1d", auto_adjust=False, progress=False)
           if isinstance(df.columns, pd.MultiIndex):
@@ -118,8 +53,8 @@ jobs:
           )
           y_ts = pd.Series(pd.to_datetime(sched.index[:pred_len]))
 
-          tokenizer = load_compatible(KronosTokenizer, "NeoQuasar/Kronos-Tokenizer-small")
-          model = load_compatible(Kronos, "NeoQuasar/Kronos-small")
+          tokenizer = KronosTokenizer.from_pretrained("NeoQuasar/Kronos-Tokenizer-base")
+          model = Kronos.from_pretrained("NeoQuasar/Kronos-small")
           predictor = KronosPredictor(model, tokenizer, device="cpu", max_context=512)
 
           preds = predictor.predict(
