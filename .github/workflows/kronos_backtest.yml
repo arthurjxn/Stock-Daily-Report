@@ -1,0 +1,182 @@
+name: Kronos Holdings Walk-Forward Backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      tickers:
+        description: "美股代码（逗号分隔）"
+        required: false
+        default: "UNH,GOOG,MCD,COHR,ASTH,POET,MIRM,HRL,NVO,IREN,FN,VSH"
+      step_days:
+        description: "历史回测步长（交易日，建议 10 控制 CPU 时长）"
+        required: false
+        default: "10"
+      max_cutoffs:
+        description: "每只股票最多评估几个历史切点"
+        required: false
+        default: "10"
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Clone Kronos & install deps
+        run: |
+          git clone --depth 1 https://github.com/shiyu-coder/Kronos.git /tmp/Kronos
+          pip install -q -r /tmp/Kronos/requirements.txt
+          pip install -q yfinance pandas_market_calendars
+      - name: Run rolling backtest
+        env:
+          PYTHONPATH: /tmp/Kronos
+          INPUT_TICKERS: ${{ inputs.tickers }}
+          SECRET_HOLDINGS: ${{ secrets.HOLDINGS }}
+          STEP_DAYS: ${{ inputs.step_days }}
+          MAX_CUTOFFS: ${{ inputs.max_cutoffs }}
+        run: |
+          python - <<'EOF'
+          import os
+          import numpy as np
+          import pandas as pd
+          import yfinance as yf
+          from model import Kronos, KronosTokenizer, KronosPredictor
+
+          raw = os.getenv("SECRET_HOLDINGS") or os.getenv("INPUT_TICKERS") or "UNH,GOOG,MCD,COHR,ASTH,POET,MIRM,HRL,NVO,IREN,FN,VSH"
+          tickers = [t.strip().upper() for t in raw.split(",") if t.strip()]
+          step_days = max(1, int(os.getenv("STEP_DAYS", "10")))
+          max_cutoffs = max(1, int(os.getenv("MAX_CUTOFFS", "10")))
+
+          lookback = 200
+          horizons = [3, 7, 14]
+          pred_len = max(horizons)
+
+          tokenizer = KronosTokenizer.from_pretrained("NeoQuasar/Kronos-Tokenizer-base")
+          model = Kronos.from_pretrained("NeoQuasar/Kronos-small")
+          predictor = KronosPredictor(model, tokenizer, device="cpu", max_context=512)
+
+          detail_rows = []
+          summary_rows = []
+
+          for ticker in tickers:
+              df = yf.download(ticker, period="2y", interval="1d", auto_adjust=False, progress=False)
+              if isinstance(df.columns, pd.MultiIndex):
+                  df.columns = df.columns.get_level_values(0)
+              df = df.reset_index().dropna(subset=["Close"]).reset_index(drop=True)
+              if len(df) < lookback + pred_len + 20:
+                  continue
+
+              df_input = pd.DataFrame({
+                  "timestamps": pd.to_datetime(df["Date"]),
+                  "open": df["Open"].astype(float),
+                  "high": df["High"].astype(float),
+                  "low": df["Low"].astype(float),
+                  "close": df["Close"].astype(float),
+                  "volume": df["Volume"].astype(float),
+              })
+              df_input["amount"] = df_input["close"] * df_input["volume"]
+
+              last_valid_idx = len(df_input) - pred_len - 1
+              candidate_indices = list(range(last_valid_idx, lookback - 1, -step_days))
+              cutoff_indices = list(reversed(candidate_indices[:max_cutoffs]))
+
+              for h in horizons:
+                  dir_hits, pred_errs, base_errs = [], [], []
+                  for idx in cutoff_indices:
+                      x_slice = df_input.iloc[idx - lookback + 1 : idx + 1].reset_index(drop=True)
+                      y_slice = df_input.iloc[idx + 1 : idx + 1 + pred_len].reset_index(drop=True)
+
+                      x_df = x_slice[["open", "high", "low", "close", "volume", "amount"]]
+                      x_ts = pd.Series(x_slice["timestamps"].values)
+                      y_ts = pd.Series(y_slice["timestamps"].values)
+
+                      preds = predictor.predict(
+                          df=x_df,
+                          x_timestamp=x_ts,
+                          y_timestamp=y_ts,
+                          pred_len=pred_len,
+                          T=0.75,
+                          top_p=0.9,
+                          sample_count=1,
+                      )
+
+                      base_close = float(x_slice["close"].iloc[-1])
+                      actual_close = float(y_slice["close"].iloc[h - 1])
+                      pred_close = float(preds["close"].iloc[h - 1])
+
+                      actual_ret = actual_close / base_close - 1.0
+                      pred_ret = pred_close / base_close - 1.0
+
+                      if actual_ret != 0:
+                          dir_hits.append(1.0 if np.sign(pred_ret) == np.sign(actual_ret) else 0.0)
+                      pred_errs.append(abs(pred_close - actual_close) / base_close)
+                      base_errs.append(abs(actual_close - base_close) / base_close)
+
+                      detail_rows.append({
+                          "ticker": ticker,
+                          "cutoff": str(x_slice["timestamps"].iloc[-1].date()),
+                          "horizon": h,
+                          "base_close": round(base_close, 2),
+                          "pred_close": round(pred_close, 2),
+                          "actual_close": round(actual_close, 2),
+                          "pred_ret_%": round(pred_ret * 100, 2),
+                          "actual_ret_%": round(actual_ret * 100, 2),
+                      })
+
+                  mae_pred = float(np.mean(pred_errs)) * 100
+                  mae_base = float(np.mean(base_errs)) * 100
+                  summary_rows.append({
+                      "ticker": ticker,
+                      "horizon": h,
+                      "n": len(cutoff_indices),
+                      "hit_rate_%": round(float(np.mean(dir_hits)) * 100, 1) if dir_hits else np.nan,
+                      "mae_pred_%": round(mae_pred, 2),
+                      "mae_hold_last_%": round(mae_base, 2),
+                      "beats_hold_last": mae_pred < mae_base,
+                  })
+
+          sum_df = pd.DataFrame(summary_rows)
+          det_df = pd.DataFrame(detail_rows)
+          sum_df.to_csv("backtest_summary.csv", index=False)
+          det_df.to_csv("backtest_details.csv", index=False)
+
+          lines = ["# Kronos 持仓历史滚动回测汇总", ""]
+          if not sum_df.empty:
+              agg = sum_df.groupby("horizon", as_index=False).agg(
+                  avg_hit_rate=("hit_rate_%", "mean"),
+                  avg_mae_pred=("mae_pred_%", "mean"),
+                  avg_mae_hold_last=("mae_hold_last_%", "mean"),
+                  beat_ratio=("beats_hold_last", "mean"),
+              )
+              lines.append("## 按周期总览")
+              for _, r in agg.iterrows():
+                  lines.append(
+                      f"- **{int(r['horizon'])}日**: 平均方向命中率 {r['avg_hit_rate']:.1f}% | "
+                      f"预测 MAE {r['avg_mae_pred']:.2f}% vs 维持现价 MAE {r['avg_mae_hold_last']:.2f}% | "
+                      f"跑赢现价基线比例 {r['beat_ratio']*100:.0f}%"
+                  )
+              lines.append("")
+              lines.append("## 分标的明细（节选）")
+              for _, r in sum_df.sort_values(["horizon", "hit_rate_%"], ascending=[True, False]).iterrows():
+                  lines.append(
+                      f"- {r['ticker']} ({int(r['horizon'])}日): 命中 {r['hit_rate_%']:.1f}% | "
+                      f"MAE {r['mae_pred_%']:.2f}% (基线 {r['mae_hold_last_%']:.2f}%)"
+                  )
+
+          report = "\n".join(lines)
+          print(report)
+          with open("backtest_summary.md", "w", encoding="utf-8") as f:
+              f.write(report)
+          EOF
+      - name: Upload backtest artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kronos-backtest-results
+          path: |
+            backtest_summary.md
+            backtest_summary.csv
+            backtest_details.csv
