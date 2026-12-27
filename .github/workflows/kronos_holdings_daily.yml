@@ -1,0 +1,110 @@
+name: Kronos US Holdings Daily Report
+
+on:
+  schedule:
+    - cron: "0 22 * * 1-5"   # UTC 22:00（约美东 17:00 收盘后；新加坡时间为次日 06:00）
+  workflow_dispatch:
+    inputs:
+      tickers:
+        description: "美股代码（逗号分隔）"
+        required: false
+        default: "AAPL,MSFT,NVDA,QQQ"
+
+jobs:
+  predict:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Clone Kronos & install deps
+        run: |
+          git clone --depth 1 https://github.com/shiyu-coder/Kronos.git /tmp/Kronos
+          pip install -q -r /tmp/Kronos/requirements.txt
+          pip install -q yfinance pandas_market_calendars requests
+      - name: Run Kronos multi-ticker report
+        env:
+          PYTHONPATH: /tmp/Kronos
+          INPUT_TICKERS: ${{ inputs.tickers }}
+          SECRET_HOLDINGS: ${{ secrets.HOLDINGS }}
+          WEBHOOK_URL: ${{ secrets.REPORT_WEBHOOK_URL }}
+        run: |
+          python - <<'EOF'
+          import datetime as dt
+          import os
+          import numpy as np
+          import pandas as pd
+          import requests
+          import yfinance as yf
+          import pandas_market_calendars as mcal
+          from model import Kronos, KronosTokenizer, KronosPredictor
+
+          raw = os.getenv("SECRET_HOLDINGS") or os.getenv("INPUT_TICKERS") or "AAPL,MSFT,NVDA,QQQ"
+          tickers = [t.strip().upper() for t in raw.split(",") if t.strip()]
+
+          lookback, pred_len, sample_count = 120, 5, 5
+          nyse = mcal.get_calendar("NYSE")
+
+          tokenizer = KronosTokenizer.from_pretrained("NeoQuasar/Kronos-Tokenizer-base")
+          model = Kronos.from_pretrained("NeoQuasar/Kronos-small")
+          predictor = KronosPredictor(model, tokenizer, device="cpu", max_context=512)
+
+          lines = [f"# Kronos 美股持仓预测日报（{dt.date.today().isoformat()}）", ""]
+
+          for ticker in tickers:
+              df = yf.download(ticker, period="1y", interval="1d", auto_adjust=False, progress=False)
+              if isinstance(df.columns, pd.MultiIndex):
+                  df.columns = df.columns.get_level_values(0)
+              df = df.reset_index().dropna(subset=["Close"])
+
+              df_input = pd.DataFrame({
+                  "timestamps": pd.to_datetime(df["Date"]),
+                  "open": df["Open"].astype(float),
+                  "high": df["High"].astype(float),
+                  "low": df["Low"].astype(float),
+                  "close": df["Close"].astype(float),
+                  "volume": df["Volume"].astype(float),
+              })
+              df_input["amount"] = df_input["close"] * df_input["volume"]
+
+              x_df = df_input.iloc[-lookback:][["open", "high", "low", "close", "volume", "amount"]].reset_index(drop=True)
+              x_ts = pd.Series(df_input.iloc[-lookback:]["timestamps"].values)
+
+              sched = nyse.schedule(
+                  start_date=(x_ts.iloc[-1] + pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
+                  end_date=(x_ts.iloc[-1] + pd.Timedelta(days=25)).strftime("%Y-%m-%d"),
+              )
+              y_ts = pd.Series(pd.to_datetime(sched.index[:pred_len]))
+
+              preds = predictor.predict(
+                  df=x_df,
+                  x_timestamp=x_ts,
+                  y_timestamp=y_ts,
+                  pred_len=pred_len,
+                  T=0.8,
+                  top_p=0.9,
+                  sample_count=sample_count,
+              )
+
+              last_close = float(x_df["close"].iloc[-1])
+              pred_close = float(preds["close"].iloc[-1])
+              pct = (pred_close / last_close - 1.0) * 100
+              lines.append(f"- **{ticker}**: 最新 `${last_close:.2f}` → 5日预测 `${pred_close:.2f}`（`{pct:+.2f}%`）")
+
+          lines.append("")
+          lines.append("> 仅作量价概率参考；财报日前后与宏观数据日需人工屏蔽。")
+          report = "\n".join(lines)
+          print(report)
+
+          with open("kronos_report.md", "w", encoding="utf-8") as f:
+              f.write(report)
+
+          webhook = os.getenv("WEBHOOK_URL", "").strip()
+          if webhook:
+              requests.post(webhook, json={"text": report}, timeout=15).raise_for_status()
+      - name: Upload report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kronos-us-report
+          path: kronos_report.md
