@@ -1,4 +1,4 @@
-name: Daily Swing Trade Report (All Markets)
+name: Daily Actionable Swing Checklist (All Markets)
 
 on:
   schedule:
@@ -10,9 +10,13 @@ on:
         description: "可选：覆盖股票代码列表（逗号分隔）"
         required: false
         default: ""
+      order_budget_usd:
+        description: "单笔标准动作预算（美元等值，如 1000）"
+        required: false
+        default: "1000"
 
 jobs:
-  swing-score-and-email:
+  actionable-checklist-email:
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -27,10 +31,11 @@ jobs:
         run: |
           pip install --no-cache-dir yfinance pandas numpy
 
-      - name: Run swing scoring & send Gmail
+      - name: Run swing checklist & send Gmail
         env:
           INPUT_TICKERS: ${{ inputs.tickers }}
           SECRET_HOLDINGS: ${{ secrets.ALL_HOLDINGS }}
+          ORDER_BUDGET_USD: ${{ inputs.order_budget_usd || '1000' }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
@@ -38,6 +43,7 @@ jobs:
         run: |
           python - <<'EOF'
           import datetime as dt
+          import math
           import os
           import smtplib
           from email.mime.multipart import MIMEMultipart
@@ -120,6 +126,9 @@ jobs:
               grp = market_group(symbol)
               return "HK$" if grp == "HK" else ("¥" if grp == "CN" else "$")
 
+          def fx_to_usd(grp: str) -> float:
+              return 1 / 7.8 if grp == "HK" else (1 / 7.2 if grp == "CN" else 1.0)
+
           def calc_rsi(series: pd.Series, period: int = 14) -> pd.Series:
               delta = series.diff()
               gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
@@ -142,13 +151,12 @@ jobs:
               dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
               return dx.ewm(alpha=1 / period, adjust=False).mean()
 
-          def calc_atr_pct(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> pd.Series:
+          def calc_atr(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> pd.Series:
               tr = pd.concat(
                   [high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()],
                   axis=1,
               ).max(axis=1)
-              atr = tr.ewm(alpha=1 / period, adjust=False).mean()
-              return (atr / close.replace(0, np.nan)) * 100
+              return tr.ewm(alpha=1 / period, adjust=False).mean()
 
           def get_vix_regime() -> tuple[str, float, float, float]:
               try:
@@ -182,8 +190,10 @@ jobs:
               except Exception:
                   return None
 
-          def decide_swing_action(
+          def build_action_plan(
               symbol: str,
+              grp: str,
+              ccy: str,
               c_now: float,
               c_prev: float,
               o_now: float,
@@ -195,61 +205,135 @@ jobs:
               rsi_prev: float,
               adx_now: float,
               rvol_now: float,
-              atr_now: float,
+              atr_val: float,
               hist_now: float,
               hist_prev: float,
               high20_prev: float,
               regime: str,
               dte: int | None,
               illiquid: bool,
-          ) -> tuple[str, str, str]:
-              """返回: (信号标签, 信号色, 具体买卖提示)"""
-              is_lev = symbol in LEV_ETF_TICKERS
-
+              budget_usd: float,
+          ) -> dict | None:
+              """仅在需要动作时返回具体执行计划，否则返回 None。"""
               if illiquid:
-                  return "观望", "#5f6368", "流动性不足，暂不新开仓"
+                  return None
 
-              if dte is not None and -5 <= dte <= 2:
-                  return "财报避险", COLOR_ORANGE, f"距财报{dte}天，暂停追买；持仓可减仓防跳空"
+              is_lev = symbol in LEV_ETF_TICKERS
+              budget_local = budget_usd / fx_to_usd(grp)
+              if is_lev:
+                  budget_local *= 0.5  # 杠杆 ETF 预算减半
 
-              # 1) 强止盈/卖点：过热 + 滞涨/放量派发
-              if rsi_now > 78 or (rsi_now > 72 and ma50_dist_pct > 15.0):
-                  if rvol_now > 2.0 and c_now < o_now:
-                      return "分批止盈", COLOR_RED, "高位放量滞涨，建议先卖1/3~1/2锁定利润"
-                  return "分批止盈", COLOR_ORANGE, "RSI偏高/乖离过大，逢高分批兑现，不追涨"
+              def calc_qty(price: float, ratio: float = 1.0) -> int:
+                  raw_qty = (budget_local * ratio) / max(price, 0.01)
+                  # A股/港股向下取整提示；美股直接取整（最小 1 股）
+                  if grp == "CN":
+                      return max(100, int(raw_qty // 100) * 100)
+                  return max(1, int(math.floor(raw_qty)))
 
-              # 2) 破位防守/卖点：跌破 MA50 连续 2 日且低于 MA200
-              if below_ma50_days >= 2 and c_now < ma200_now and hist_now < hist_prev:
-                  return "破位减仓", COLOR_RED, "连续跌破MA50且弱势延续，建议止损/减仓观望"
-
-              # 3) 波段低吸买点：回踩 MA50 附近或超卖后 RSI 拐头向上收阳
               rsi_turn_up = rsi_now > rsi_prev
               bull_candle = c_now > o_now and c_now >= c_prev
               near_ma50 = -6.0 <= ma50_dist_pct <= 4.0
 
+              # 1) 财报避险
+              if dte is not None and -5 <= dte <= 2:
+                  sell_lo = round(c_now * 0.995, 2)
+                  sell_hi = round(c_now * 1.01, 2)
+                  return {
+                      "signal": "财报避险",
+                      "sig_color": COLOR_ORANGE,
+                      "action": f"暂不新开仓；若持有则挂限价减仓 30%~50%",
+                      "price_plan": f"减仓参考 {ccy}{sell_lo}~{ccy}{sell_hi}",
+                      "qty_plan": "减现有持仓 1/3 ~ 1/2",
+                      "risk_plan": f"距财报 {dte} 天，防隔夜跳空",
+                      "priority": 4,
+                  }
+
+              # 2) 分批止盈（卖点）
+              if rsi_now > 78 or (rsi_now > 72 and ma50_dist_pct > 15.0):
+                  sell_lo = round(c_now * 0.995, 2)
+                  sell_hi = round(c_now + 0.35 * atr_val, 2)
+                  stop_trail = round(c_now - 1.5 * atr_val, 2)
+                  is_exhaust = rvol_now > 2.0 and c_now < o_now
+                  ratio_text = "卖 1/3 ~ 1/2" if is_exhaust else "先卖 1/3"
+                  return {
+                      "signal": "分批止盈",
+                      "sig_color": COLOR_RED if is_exhaust else COLOR_ORANGE,
+                      "action": "高位放量滞涨，挂限价分批兑现" if is_exhaust else "RSI偏高/乖离过大，逢高分批止盈",
+                      "price_plan": f"限价卖 {ccy}{sell_lo}~{ccy}{sell_hi}",
+                      "qty_plan": f"{ratio_text} 现有持仓",
+                      "risk_plan": f"剩余仓位追踪止盈 {ccy}{stop_trail}",
+                      "priority": 2,
+                  }
+
+              # 3) 破位减仓（卖点）
+              if below_ma50_days >= 2 and c_now < ma200_now and hist_now < hist_prev:
+                  sell_lo = round(c_now * 0.99, 2)
+                  sell_hi = round(c_now * 1.005, 2)
+                  return {
+                      "signal": "破位减仓",
+                      "sig_color": COLOR_RED,
+                      "action": "连续跌破MA50且弱势延续，反弹挂限价减仓/止损",
+                      "price_plan": f"限价卖 {ccy}{sell_lo}~{ccy}{sell_hi}",
+                      "qty_plan": "减 1/2 或清仓止损",
+                      "risk_plan": f"收回 MA50 ({ccy}{round(ma50_now,2)}) 前不接飞刀",
+                      "priority": 3,
+                  }
+
+              # 4) 波段买点（低吸）
               if regime != "panic" and near_ma50 and (30.0 <= rsi_now <= 52.0) and rsi_turn_up and bull_candle:
-                  if is_lev:
-                      return "试探低吸", COLOR_GREEN, "杠杆ETF回踩企稳，仅轻仓短波段试探，设紧止损"
-                  return "波段买点(低吸)", COLOR_DEEP_GREEN, "回踩MA50后RSI拐头收阳，可分2批低吸，止损2×ATR"
+                  buy_lo = round(c_now - 0.35 * atr_val, 2)
+                  buy_hi = round(c_now * 1.003, 2)
+                  stop_p = round(c_now - 2.0 * atr_val, 2)
+                  tp_p = round(c_now + 2.5 * atr_val, 2)
+                  qty = calc_qty(c_now, ratio=0.5)  # 分 2 批，首仓 50%
+                  return {
+                      "signal": "试探低吸" if is_lev else "波段买点(低吸)",
+                      "sig_color": COLOR_GREEN if is_lev else COLOR_DEEP_GREEN,
+                      "action": "开盘后30–60m企稳再挂限价买首仓" if not is_lev else "杠杆ETF仅轻仓试探，勿长拿",
+                      "price_plan": f"限价买 {ccy}{buy_lo}~{ccy}{buy_hi}",
+                      "qty_plan": f"约 {qty} 股（首仓 50%，≈${int(budget_usd * (0.25 if is_lev else 0.5))}）",
+                      "risk_plan": f"止损 {ccy}{stop_p} | 目标 {ccy}{tp_p}",
+                      "priority": 1,
+                  }
 
-              # 4) 突破加仓买点：站稳 MA50 & 突破 20 日高点 + 放量 + ADX 达标
+              # 5) 突破加仓（买点）
               if c_now > ma50_now and c_now > high20_prev and rvol_now >= 1.2 and 18.0 <= adx_now <= 40.0 and rsi_now <= 70.0:
-                  if is_lev:
-                      return "轻仓跟随", COLOR_GREEN, "杠杆ETF放量突破，仅轻仓短做，勿长拿"
-                  return "突破加仓", COLOR_DEEP_GREEN, "放量突破20日高点，趋势确认，可加第二批仓位"
+                  buy_lo = round(max(high20_prev, c_now - 0.25 * atr_val), 2)
+                  buy_hi = round(c_now * 1.005, 2)
+                  stop_p = round(c_now - 2.0 * atr_val, 2)
+                  tp_p = round(c_now + 3.0 * atr_val, 2)
+                  qty = calc_qty(c_now, ratio=0.5)
+                  return {
+                      "signal": "轻仓跟随" if is_lev else "突破加仓",
+                      "sig_color": COLOR_GREEN if is_lev else COLOR_DEEP_GREEN,
+                      "action": "放量突破20日高点，回踩不破挂限价加仓",
+                      "price_plan": f"限价买 {ccy}{buy_lo}~{ccy}{buy_hi}",
+                      "qty_plan": f"约 {qty} 股（加仓 50%，≈${int(budget_usd * (0.25 if is_lev else 0.5))}）",
+                      "risk_plan": f"止损 {ccy}{stop_p} | 目标 {ccy}{tp_p}",
+                      "priority": 1,
+                  }
 
-              # 5) 极端恐慌超跌提示
+              # 6) 超跌反抽
               if rsi_now < 28.0 and hist_now > hist_prev and bull_candle:
-                  return "超跌反抽", COLOR_GREEN, "极度超卖初步止跌，仅小仓博反弹，快进快出"
+                  buy_lo = round(c_now - 0.3 * atr_val, 2)
+                  buy_hi = round(c_now, 2)
+                  stop_p = round(c_now - 1.5 * atr_val, 2)
+                  tp_p = round(c_now + 2.0 * atr_val, 2)
+                  qty = calc_qty(c_now, ratio=0.3)
+                  return {
+                      "signal": "超跌反抽",
+                      "sig_color": COLOR_GREEN,
+                      "action": "极度超卖止跌，仅小仓快进快出博反弹",
+                      "price_plan": f"限价买 {ccy}{buy_lo}~{ccy}{buy_hi}",
+                      "qty_plan": f"约 {qty} 股（小仓 30%，≈${int(budget_usd * 0.3)}）",
+                      "risk_plan": f"止损 {ccy}{stop_p} | 目标 {ccy}{tp_p}",
+                      "priority": 5,
+                  }
 
-              # 6) 持有 / 观望
-              if c_now > ma50_now and ma50_now >= ma200_now:
-                  return "持股待涨", "#0b8043", "多头结构完整，沿MA50或2×ATR追踪止盈持有"
-              if c_now < ma50_now:
-                  return "观望等待", "#5f6368", "MA50下方偏弱，等重新站稳或RSI企稳再考虑低吸"
-              return "震荡观望", "#5f6368", "无明确波段共振信号，控制仓位等待方向"
+              # 其他状态（持股待涨 / 震荡观望 / 偏弱观望）不进入当日可动作清单
+              return None
 
-          def score_ticker(symbol: str, regime: str, k_regime: float, min_adv_usd_eq: float) -> dict | None:
+          def analyze_ticker(symbol: str, regime: str, min_adv_usd_eq: float, budget_usd: float) -> dict | None:
               try:
                   t = yf.Ticker(symbol)
                   df = t.history(period="18mo", interval="1d", auto_adjust=True)
@@ -273,11 +357,9 @@ jobs:
 
                   rsi14 = calc_rsi(close, 14)
                   adx = calc_adx(high, low, close, 14)
-                  atr_pct = calc_atr_pct(high, low, close, 14)
-
+                  atr = calc_atr(high, low, close, 14)
+                  atr_pct = (atr / close.replace(0, np.nan)) * 100
                   rvol = vol / vol.rolling(20).mean().replace(0, np.nan)
-                  obv = (np.sign(close.diff().fillna(0)) * vol).cumsum()
-                  obv_new_high = bool(obv.iloc[-1] >= obv.tail(20).max())
 
                   c_now = float(close.iloc[-1])
                   c_prev = float(close.iloc[-2])
@@ -289,7 +371,6 @@ jobs:
                   ma50_dist_pct = (c_now / ma50_now - 1) * 100
                   below_ma50_days = int((close.iloc[-2:] < ma50.iloc[-2:]).sum())
 
-                  # 52 周相对分位（约 252 个交易日）
                   win_52w = close.tail(min(252, len(close)))
                   hi_52w = float(win_52w.max())
                   lo_52w = float(win_52w.min())
@@ -299,42 +380,35 @@ jobs:
                   rsi_now = float(rsi14.iloc[-1]) if pd.notna(rsi14.iloc[-1]) else 50.0
                   rsi_prev = float(rsi14.iloc[-2]) if pd.notna(rsi14.iloc[-2]) else rsi_now
                   adx_now = float(adx.iloc[-1]) if pd.notna(adx.iloc[-1]) else 20.0
+                  atr_val = float(atr.iloc[-1]) if pd.notna(atr.iloc[-1]) else c_now * 0.025
                   atr_now = float(atr_pct.iloc[-1]) if pd.notna(atr_pct.iloc[-1]) else 2.5
                   rvol_now = float(rvol.iloc[-1]) if pd.notna(rvol.iloc[-1]) else 1.0
                   hist_now = float(hist.iloc[-1])
                   hist_prev = float(hist.iloc[-2])
 
-                  adv_20_local = float((close * vol).rolling(20).mean().iloc[-1])
                   grp = market_group(symbol)
-                  fx_to_usd = 1 / 7.8 if grp == "HK" else (1 / 7.2 if grp == "CN" else 1.0)
-                  adv_20_usd = adv_20_local * fx_to_usd
+                  ccy = currency_symbol(symbol)
+                  adv_20_local = float((close * vol).rolling(20).mean().iloc[-1])
+                  adv_20_usd = adv_20_local * fx_to_usd(grp)
                   illiquid = adv_20_usd < min_adv_usd_eq
 
                   dte = None
                   if grp == "US" and symbol not in ETF_TICKERS and symbol not in LEV_ETF_TICKERS:
                       dte = get_days_to_earnings(t)
 
-                  signal, sig_color, action_tip = decide_swing_action(
-                      symbol=symbol,
-                      c_now=c_now,
-                      c_prev=c_prev,
-                      o_now=o_now,
-                      ma50_now=ma50_now,
-                      ma200_now=ma200_now,
-                      ma50_dist_pct=ma50_dist_pct,
-                      below_ma50_days=below_ma50_days,
-                      rsi_now=rsi_now,
-                      rsi_prev=rsi_prev,
-                      adx_now=adx_now,
-                      rvol_now=rvol_now,
-                      atr_now=atr_now,
-                      hist_now=hist_now,
-                      hist_prev=hist_prev,
-                      high20_prev=high20_prev,
-                      regime=regime,
-                      dte=dte,
-                      illiquid=illiquid,
+                  plan = build_action_plan(
+                      symbol=symbol, grp=grp, ccy=ccy,
+                      c_now=c_now, c_prev=c_prev, o_now=o_now,
+                      ma50_now=ma50_now, ma200_now=ma200_now,
+                      ma50_dist_pct=ma50_dist_pct, below_ma50_days=below_ma50_days,
+                      rsi_now=rsi_now, rsi_prev=rsi_prev, adx_now=adx_now,
+                      rvol_now=rvol_now, atr_val=atr_val,
+                      hist_now=hist_now, hist_prev=hist_prev,
+                      high20_prev=high20_prev, regime=regime,
+                      dte=dte, illiquid=illiquid, budget_usd=budget_usd,
                   )
+                  if plan is None:
+                      return None
 
                   tags = [grp]
                   if symbol in LEV_ETF_TICKERS:
@@ -342,23 +416,10 @@ jobs:
                   elif symbol in ETF_TICKERS:
                       tags.append("ETF")
 
-                  # 排序优先级：买点/卖点排在最前面，方便早上扫一眼
-                  priority_map = {
-                      "波段买点(低吸)": 1,
-                      "突破加仓": 2,
-                      "分批止盈": 3,
-                      "破位减仓": 4,
-                      "财报避险": 5,
-                      "超跌反抽": 6,
-                      "试探低吸": 7,
-                      "轻仓跟随": 8,
-                      "持股待涨": 9,
-                  }
-
                   return {
                       "ticker": symbol,
                       "tags": "/".join(tags),
-                      "ccy": currency_symbol(symbol),
+                      "ccy": ccy,
                       "close": round(c_now, 2),
                       "chg_1d": round(chg_1d, 2),
                       "ma50_dist": round(ma50_dist_pct, 1),
@@ -367,11 +428,7 @@ jobs:
                       "adx": round(adx_now, 1),
                       "rvol": round(rvol_now, 2),
                       "atr_pct": round(atr_now, 2),
-                      "signal": signal,
-                      "sig_color": sig_color,
-                      "action_tip": action_tip,
-                      "dte": "" if dte is None else dte,
-                      "priority": priority_map.get(signal, 99),
+                      **plan,
                   }
               except Exception:
                   return None
@@ -388,131 +445,103 @@ jobs:
                   tickers.append(sym)
 
           min_adv_usd = float(os.getenv("MIN_ADV_USD_EQUIV", "2000000"))
+          budget_usd = float(os.getenv("ORDER_BUDGET_USD", "1000"))
           regime, k_regime, vix_now, vix_ma60 = get_vix_regime()
-          rows = [r for sym in tickers if (r := score_ticker(sym, regime, k_regime, min_adv_usd)) is not None]
-
-          if not rows:
-              print("No valid tickers with sufficient data; skip sending email.")
-              raise SystemExit(0)
-
+          rows = [r for sym in tickers if (r := analyze_ticker(sym, regime, min_adv_usd, budget_usd)) is not None]
           rows.sort(key=lambda x: (x["priority"], x["ticker"]))
 
           sgt_now = dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
           stamp = sgt_now.strftime("%Y-%m-%d %H:%M SGT")
 
-          buy_cnt = sum(1 for r in rows if "买" in r["signal"] or "加仓" in r["signal"] or "低吸" in r["signal"])
-          sell_cnt = sum(1 for r in rows if "止盈" in r["signal"] or "减仓" in r["signal"])
+          if not rows:
+              body_html = f"""
+              <html><body style="font-family:Arial,sans-serif;font-size:13px;">
+                <h3>今日可动作清单 ({stamp})</h3>
+                <p><b>VIX 状态：</b>{regime.upper()} (K={k_regime}) &nbsp;|&nbsp; VIX={vix_now:.2f} / MA60={vix_ma60:.2f}</p>
+                <p>✅ 今日共扫描 {len(tickers)} 只标的，<b>暂无触发买点 / 卖点 / 财报避险的股票</b>，继续按原计划持有或观望即可。</p>
+              </body></html>
+              """
+              subject = f"[今日无动作] {sgt_now.strftime('%Y-%m-%d')} VIX={vix_now:.1f}"
+          else:
+              trs = []
+              for r in rows:
+                  trs.append(
+                      f"<tr>"
+                      f"<td><b>{r['ticker']}</b> <small>({r['tags']})</small></td>"
+                      f"<td>{r['ccy']}{r['close']} ({r['chg_1d']:+.1f}%)</td>"
+                      f"<td style='color:{r['sig_color']};font-weight:bold'>{r['signal']}</td>"
+                      f"<td style='font-size:12px;'>{r['action']}</td>"
+                      f"<td style='font-size:12px;'><b>{r['price_plan']}</b></td>"
+                      f"<td style='font-size:12px;'>{r['qty_plan']}</td>"
+                      f"<td style='font-size:12px;'>{r['risk_plan']}</td>"
+                      f"<td style='{style_rsi14_swing(r['rsi14'])}'>{r['rsi14']}</td>"
+                      f"<td style='{style_adx_swing(r['adx'])}'>{r['adx']}</td>"
+                      f"<td style='{style_rvol_swing(r['rvol'])}'>{r['rvol']}x</td>"
+                      f"<td style='{style_atr_pct_swing(r['atr_pct'])}'>{r['atr_pct']}%</td>"
+                      f"</tr>"
+                  )
 
-          trs = []
-          for r in rows:
-              trs.append(
-                  f"<tr>"
-                  f"<td><b>{r['ticker']}</b> <small>({r['tags']})</small></td>"
-                  f"<td>{r['ccy']}{r['close']}</td>"
-                  f"<td>{r['chg_1d']:+.2f}%</td>"
-                  f"<td style='color:{r['sig_color']};font-weight:bold'>{r['signal']}</td>"
-                  f"<td style='font-size:12px;'>{r['action_tip']}</td>"
-                  f"<td>{r['ma50_dist']:+.1f}%</td>"
-                  f"<td>{r['pos_52w']:.0f}%</td>"
-                  f"<td style='{style_rsi14_swing(r['rsi14'])}'>{r['rsi14']}</td>"
-                  f"<td style='{style_adx_swing(r['adx'])}'>{r['adx']}</td>"
-                  f"<td style='{style_rvol_swing(r['rvol'])}'>{r['rvol']}x</td>"
-                  f"<td style='{style_atr_pct_swing(r['atr_pct'])}'>{r['atr_pct']}%</td>"
-                  f"<td>{r['dte']}</td>"
-                  f"</tr>"
-              )
+              reference_html = f"""
+              <hr style="margin-top:20px;border:none;border-top:1px solid #ddd;"/>
+              <h4 style="margin:10px 0 6px;">波段版（1–2个月低买高卖）色阶参考</h4>
+              <table border="1" cellpadding="5" cellspacing="0" style="border-collapse:collapse;border-color:#ddd;font-size:12px;">
+                <thead style="background:#f5f5f5;">
+                  <tr>
+                    <th>指标</th>
+                    <th style="background:{COLOR_DEEP_GREEN};color:#fff;">特别好</th>
+                    <th style="background:{COLOR_GREEN};color:#fff;">好</th>
+                    <th style="background:{COLOR_ORANGE};color:#fff;">偏不好</th>
+                    <th style="background:{COLOR_RED};color:#fff;">很不好</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr><td><b>RSI(14)</b></td><td>40~55 或 65~75</td><td>30~40 或 55~65</td><td>25~30 或 75~82</td><td>&lt;25 或 &gt;82</td></tr>
+                  <tr><td><b>ADX(14)</b></td><td>22~35</td><td>18~22 或 35~45</td><td>14~18</td><td>&lt;14 或 &gt;45</td></tr>
+                  <tr><td><b>RVOL(20)</b></td><td>1.20x~2.20x</td><td>0.80x~1.20x</td><td>0.55x~0.80x 或 2.20x~3.50x</td><td>&lt;0.55x 或 &gt;3.50x</td></tr>
+                  <tr><td><b>ATR%(14)</b></td><td>1.50%~3.50%</td><td>1.00%~1.50% 或 3.50%~5.50%</td><td>5.50%~8.00% 或 &lt;1.00%</td><td>&gt;8.00%</td></tr>
+                </tbody>
+              </table>
+              <p style="color:#666;font-size:12px;margin-top:8px;">
+                执行建议：美股尽量在开盘后 30–60 分钟再按限价单分批执行，避免开盘市价滑点；单笔默认预算 ${int(budget_usd)}（杠杆ETF自动减半）。不构成投资建议。
+              </p>
+              """
 
-          reference_html = f"""
-          <hr style="margin-top:20px;border:none;border-top:1px solid #ddd;"/>
-          <h4 style="margin:10px 0 6px;">波段版（1–2个月低买高卖）色阶与买卖规则参考</h4>
-          <p style="font-size:12px;color:#333;margin:0 0 8px;">
-            <span style="background:{COLOR_DEEP_GREEN};color:#fff;padding:1px 6px;">特别好</span>
-            <span style="background:{COLOR_GREEN};color:#fff;padding:1px 6px;">好</span>
-            <span style="background:{COLOR_ORANGE};color:#fff;padding:1px 6px;">偏不好</span>
-            <span style="background:{COLOR_RED};color:#fff;padding:1px 6px;">很不好</span>
-          </p>
-          <table border="1" cellpadding="5" cellspacing="0" style="border-collapse:collapse;border-color:#ddd;font-size:12px;">
-            <thead style="background:#f5f5f5;">
-              <tr>
-                <th>指标</th>
-                <th style="background:{COLOR_DEEP_GREEN};color:#fff;">特别好</th>
-                <th style="background:{COLOR_GREEN};color:#fff;">好</th>
-                <th style="background:{COLOR_ORANGE};color:#fff;">偏不好</th>
-                <th style="background:{COLOR_RED};color:#fff;">很不好</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><b>RSI(14)</b></td>
-                <td>40 ~ 55（回调企稳）或 65 ~ 75（冲高区）</td>
-                <td>30 ~ 40 或 55 ~ 65</td>
-                <td>25 ~ 30 或 75 ~ 82（警戒）</td>
-                <td>&lt; 25（破位）或 &gt; 82（过热止盈）</td>
-              </tr>
-              <tr>
-                <td><b>ADX(14)</b></td>
-                <td>22 ~ 35（波段展开期）</td>
-                <td>18 ~ 22 或 35 ~ 45</td>
-                <td>14 ~ 18（酝酿变盘）</td>
-                <td>&lt; 14（无方向）或 &gt; 45（趋势末期）</td>
-              </tr>
-              <tr>
-                <td><b>RVOL(20)</b></td>
-                <td>1.20x ~ 2.20x（放量确认）</td>
-                <td>0.80x ~ 1.20x（正常换手）</td>
-                <td>0.55x ~ 0.80x 或 2.20x ~ 3.50x</td>
-                <td>&lt; 0.55x 或 &gt; 3.50x（派发风险）</td>
-              </tr>
-              <tr>
-                <td><b>ATR%(14)</b></td>
-                <td>1.50% ~ 3.50%（适合波段）</td>
-                <td>1.00% ~ 1.50% 或 3.50% ~ 5.50%</td>
-                <td>5.50% ~ 8.00% 或 &lt; 1.00%</td>
-                <td>&gt; 8.00%（高波易扫损）</td>
-              </tr>
-            </tbody>
-          </table>
-          <p style="color:#666;font-size:12px;margin-top:8px;">
-            注：无数据或不足 210 日 K 线标的已自动剔除；杠杆 ETF（RKLX/POEL）已额外提示仅限轻仓短做。本报告仅供量化跟踪参考，不构成投资建议。
-          </p>
-          """
-
-          html = f"""
-          <html><body style="font-family:Arial,sans-serif;font-size:13px;">
-            <h3>波段趋势与买卖信号日报 ({stamp})</h3>
-            <p>
-              <b>VIX 状态：</b>{regime.upper()} (K={k_regime}) &nbsp;|&nbsp;
-              VIX={vix_now:.2f} / MA60={vix_ma60:.2f} &nbsp;|&nbsp;
-              有效标的={len(rows)} &nbsp;|&nbsp;
-              买点/加仓={buy_cnt} &nbsp;|&nbsp;
-              止盈/减仓={sell_cnt}
-            </p>
-            <table border="1" cellpadding="6" cellspacing="0" style="border-collapse:collapse;border-color:#ddd;">
-              <thead style="background:#f5f5f5;">
-                <tr>
-                  <th>代码</th><th>收盘</th><th>日涨跌</th><th>波段信号</th><th>买卖提示</th>
-                  <th>距MA50</th><th>52周分位</th><th>RSI(14)</th><th>ADX(14)</th><th>RVOL(20)</th><th>ATR%(14)</th><th>财报(天)</th>
-                </tr>
-              </thead>
-              <tbody>{''.join(trs)}</tbody>
-            </table>
-            {reference_html}
-          </body></html>
-          """
+              body_html = f"""
+              <html><body style="font-family:Arial,sans-serif;font-size:13px;">
+                <h3>今日可动作清单 ({stamp})</h3>
+                <p>
+                  <b>VIX 状态：</b>{regime.upper()} (K={k_regime}) &nbsp;|&nbsp;
+                  VIX={vix_now:.2f} / MA60={vix_ma60:.2f} &nbsp;|&nbsp;
+                  <b>触发动作={len(rows)} 只</b>（已过滤无信号及数据不足标的）
+                </p>
+                <table border="1" cellpadding="6" cellspacing="0" style="border-collapse:collapse;border-color:#ddd;">
+                  <thead style="background:#f5f5f5;">
+                    <tr>
+                      <th>代码</th><th>收盘(日涨跌)</th><th>信号</th><th>动作说明</th>
+                      <th>建议限价</th><th>建议交易量</th><th>止损 / 目标</th>
+                      <th>RSI(14)</th><th>ADX(14)</th><th>RVOL(20)</th><th>ATR%(14)</th>
+                    </tr>
+                  </thead>
+                  <tbody>{''.join(trs)}</tbody>
+                </table>
+                {reference_html}
+              </body></html>
+              """
+              subject = f"[当日动作清单 {len(rows)}只] {sgt_now.strftime('%Y-%m-%d')} VIX={vix_now:.1f}"
 
           gmail_user = os.getenv("GMAIL_USER", "").strip()
           gmail_pass = "".join(os.getenv("GMAIL_APP_PASSWORD", "").split())
           email_to = (os.getenv("EMAIL_TO", "").strip() or gmail_user)
           if gmail_user and gmail_pass:
               msg = MIMEMultipart("alternative")
-              msg["Subject"] = f"[波段信号] {sgt_now.strftime('%Y-%m-%d')} 买点{buy_cnt}/卖点{sell_cnt} VIX={vix_now:.1f}"
+              msg["Subject"] = subject
               msg["From"] = gmail_user
               msg["To"] = email_to
-              msg.attach(MIMEText(html, "html", "utf-8"))
+              msg.attach(MIMEText(body_html, "html", "utf-8"))
               recipients = [x.strip() for x in email_to.split(",") if x.strip()]
               with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
                   server.ehlo()
                   server.login(gmail_user, gmail_pass)
                   server.sendmail(gmail_user, recipients, msg.as_string())
-              print(f"Email sent to {recipients} ({len(rows)} tickers)")
+              print(f"Email sent to {recipients} ({len(rows)} actionable tickers)")
           EOF
