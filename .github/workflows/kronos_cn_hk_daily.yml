@@ -1,0 +1,241 @@
+name: Kronos CN/HK Holdings Daily Report (1/3/7d + Confidence)
+
+on:
+  schedule:
+    - cron: "30 8 * * 1-5"    # UTC 08:30（北京时间/新加坡时间 16:30，港股/A股收盘后）
+  workflow_dispatch:
+    inputs:
+      tickers:
+        description: "港股/A股代码（逗号分隔，如 0981.HK,9988.HK,2618.HK,688981.SS）"
+        required: false
+        default: "0981.HK,9988.HK,2618.HK,688981.SS"
+      lookback:
+        description: "回顾 K 线数量"
+        required: false
+        default: "100"
+      sample_count:
+        description: "多路径采样数（建议 5~7）"
+        required: false
+        default: "7"
+
+jobs:
+  predict_cn_hk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Clone Kronos & install deps
+        run: |
+          git clone --depth 1 https://github.com/shiyu-coder/Kronos.git /tmp/Kronos
+          pip install -q -r /tmp/Kronos/requirements.txt
+          pip install -q yfinance pandas_market_calendars
+      - name: Run Kronos CN/HK report & send to Gmail
+        env:
+          PYTHONPATH: /tmp/Kronos
+          INPUT_TICKERS: ${{ inputs.tickers }}
+          SECRET_HOLDINGS: ${{ secrets.CN_HK_HOLDINGS }}
+          LOOKBACK: ${{ inputs.lookback }}
+          SAMPLE_COUNT: ${{ inputs.sample_count }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+        run: |
+          python - <<'EOF'
+          import datetime as dt
+          import os
+          import smtplib
+          from email.mime.text import MIMEText
+          import numpy as np
+          import pandas as pd
+          import yfinance as yf
+          import pandas_market_calendars as mcal
+          from model import Kronos, KronosTokenizer, KronosPredictor
+
+          raw = (
+              os.getenv("SECRET_HOLDINGS")
+              or os.getenv("INPUT_TICKERS")
+              or "0981.HK,9988.HK,2618.HK,688981.SS"
+          )
+          tickers = [t.strip().upper() for t in raw.split(",") if t.strip()]
+          lookback = max(30, int(os.getenv("LOOKBACK", "100")))
+          sample_count = max(3, int(os.getenv("SAMPLE_COUNT", "7")))
+
+          horizons = [1, 3, 7]
+          pred_len = max(horizons)
+
+          # 可按后续回测结果补充: {ticker: {h: (hit_rate_0_to_1, beats_both)}}
+          BACKTEST_PRIOR = {}
+
+          tokenizer = KronosTokenizer.from_pretrained("NeoQuasar/Kronos-Tokenizer-base")
+          model = Kronos.from_pretrained("NeoQuasar/Kronos-small")
+          predictor = KronosPredictor(model, tokenizer, device="cpu", max_context=512)
+
+          def currency_symbol(ticker: str) -> str:
+              if ticker.endswith(".HK"):
+                  return "HK$"
+              if ticker.endswith((".SS", ".SZ")):
+                  return "¥"
+              return "$"
+
+          def get_future_trading_days(ticker: str, last_ts: pd.Timestamp, n_days: int) -> pd.Series:
+              cal_candidates = ["XHKG"] if ticker.endswith(".HK") else ["XSHG", "SSE"]
+              for code in cal_candidates:
+                  try:
+                      cal = mcal.get_calendar(code)
+                      sched = cal.schedule(
+                          start_date=(last_ts + pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
+                          end_date=(last_ts + pd.Timedelta(days=35)).strftime("%Y-%m-%d"),
+                      )
+                      if len(sched.index) >= n_days:
+                          return pd.Series(pd.to_datetime(sched.index[:n_days]))
+                  except Exception:
+                      continue
+              bdays = pd.bdate_range(start=last_ts + pd.Timedelta(days=1), periods=n_days)
+              return pd.Series(bdays)
+
+          def extract_horizon_paths(preds):
+              frames = preds if isinstance(preds, (list, tuple)) else [preds]
+              closes_by_h = {h: [] for h in horizons}
+              for p in frames:
+                  arr = p["close"].to_numpy(dtype=float)
+                  for h in horizons:
+                      idx = min(h - 1, len(arr) - 1)
+                      closes_by_h[h].append(arr[idx])
+              return {h: np.array(v, dtype=float) for h, v in closes_by_h.items()}
+
+          def calc_confidence(ticker: str, h: int, path_closes: np.ndarray, base_close: float, vol_20d: float):
+              med_close = float(np.median(path_closes))
+              pct = (med_close / base_close - 1.0) * 100.0
+              if med_close >= base_close:
+                  consensus = float(np.mean(path_closes > base_close))
+              else:
+                  consensus = float(np.mean(path_closes < base_close))
+
+              iqr_pct = float((np.percentile(path_closes, 75) - np.percentile(path_closes, 25)) / max(base_close, 1e-6))
+              expected_vol = max(vol_20d * np.sqrt(h), 1e-4)
+              dispersion_ratio = iqr_pct / expected_vol
+
+              cons_score = max(0.0, (consensus - 0.5) * 2.0) * 65.0
+              disp_score = max(0.0, 1.0 - min(dispersion_ratio / 2.5, 1.0)) * 35.0
+              live_score = cons_score + disp_score
+
+              prior = BACKTEST_PRIOR.get(ticker, {}).get(h)
+              if prior is None:
+                  hit_rate, beats_both = 0.50, False
+                  prior_score = 45.0
+                  prior_label = "无回测"
+              else:
+                  hit_rate, beats_both = prior
+                  prior_score = max(0.0, min(100.0, (hit_rate - 0.30) / 0.70 * 80.0 + (20.0 if beats_both else 0.0)))
+                  prior_label = f"回测 {int(round(hit_rate * 100))}%"
+
+              score = 0.55 * prior_score + 0.45 * live_score
+              is_noise = vol_20d > 0.045
+              if is_noise:
+                  score = min(score, 45.0)
+
+              if score >= 68.0 and hit_rate >= 0.65:
+                  level = "HIGH"
+              elif score >= 46.0:
+                  level = "MED"
+              else:
+                  level = "LOW"
+
+              return med_close, pct, level, int(round(score)), prior_label, is_noise
+
+          today = dt.date.today().isoformat()
+          lines = [
+              f"Kronos 港股/A股预测日报 ({today})",
+              f"回顾={lookback}d | 采样={sample_count} | 置信度=回测先验(55%)+当日稳定度(45%)",
+              "",
+          ]
+
+          for ticker in tickers:
+              df = yf.download(ticker, period="1y", interval="1d", auto_adjust=False, progress=False)
+              if isinstance(df.columns, pd.MultiIndex):
+                  df.columns = df.columns.get_level_values(0)
+              df = df.reset_index()
+              date_col = "Date" if "Date" in df.columns else df.columns[0]
+              df = df.dropna(subset=["Close"])
+              if len(df) < 35:
+                  lines.append(f"{ticker}  数据不足或拉取失败，已跳过")
+                  lines.append("")
+                  continue
+
+              df_input = pd.DataFrame({
+                  "timestamps": pd.to_datetime(df[date_col]),
+                  "open": df["Open"].astype(float),
+                  "high": df["High"].astype(float),
+                  "low": df["Low"].astype(float),
+                  "close": df["Close"].astype(float),
+                  "volume": df["Volume"].astype(float),
+              })
+              df_input["amount"] = df_input["close"] * df_input["volume"]
+
+              use_len = min(lookback, len(df_input))
+              x_df = df_input.iloc[-use_len:][["open", "high", "low", "close", "volume", "amount"]].reset_index(drop=True)
+              x_ts = pd.Series(df_input.iloc[-use_len:]["timestamps"].values)
+              y_ts = get_future_trading_days(ticker, pd.Timestamp(x_ts.iloc[-1]), pred_len)
+
+              preds = predictor.predict(
+                  df=x_df,
+                  x_timestamp=x_ts,
+                  y_timestamp=y_ts,
+                  pred_len=pred_len,
+                  T=0.75,
+                  top_p=0.9,
+                  sample_count=sample_count,
+              )
+
+              closes_hist = x_df["close"].to_numpy(dtype=float)
+              base_close = float(closes_hist[-1])
+              hist_rets = np.diff(closes_hist[-21:]) / np.maximum(closes_hist[-21:-1], 1e-6)
+              vol_20d = max(float(np.std(hist_rets)), 1e-4)
+
+              ccy = currency_symbol(ticker)
+              path_map = extract_horizon_paths(preds)
+              ticker_noisy = vol_20d > 0.045
+              flag = " [NOISE]" if ticker_noisy else ""
+              lines.append(f"{ticker}{flag}  现价 {ccy}{base_close:.2f}")
+
+              for h in horizons:
+                  idx = min(h - 1, len(y_ts) - 1)
+                  trade_date = pd.Timestamp(y_ts.iloc[idx]).strftime("%b %d").replace(" 0", " ")
+                  med_close, pct, level, score, prior_label, _ = calc_confidence(
+                      ticker, h, path_map[h], base_close, vol_20d
+                  )
+                  lines.append(f"  · {trade_date}  {ccy}{med_close:.2f} ({pct:+.2f}%)  [{level} {score} | {prior_label}]")
+
+              lines.append("")
+
+          lines.append("说明：港股/A股涨跌停与流动性机制与美股不同，新接入标的默认中性先验；不构成交易建议。")
+          report = "\n".join(lines)
+          print(report)
+
+          with open("kronos_cn_hk_report.md", "w", encoding="utf-8") as f:
+              f.write(report)
+
+          gmail_user = os.getenv("GMAIL_USER", "").strip()
+          gmail_pass = "".join(os.getenv("GMAIL_APP_PASSWORD", "").split())
+          if gmail_user and gmail_pass:
+              msg = MIMEText(report, "plain", "utf-8")
+              msg["Subject"] = f"Kronos 港股/A股日报 ({today})"
+              msg["From"] = gmail_user
+              msg["To"] = gmail_user
+              try:
+                  with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
+                      server.ehlo()
+                      server.login(gmail_user, gmail_pass)
+                      server.sendmail(gmail_user, [gmail_user], msg.as_string())
+                  print(f"Email sent successfully to {gmail_user}")
+              except Exception as e:
+                  print(f"Gmail 发送失败: {e}")
+                  raise
+          EOF
+      - name: Upload CN/HK report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kronos-cn-hk-report
+          path: kronos_cn_hk_report.md
