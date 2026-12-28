@@ -223,4 +223,39 @@ jobs:
                   idx = min(h - 1, len(y_ts) - 1)
                   trade_date = pd.Timestamp(y_ts.iloc[idx]).strftime("%b %d").replace(" 0", " ")
                   med_close, pct, level, score, prior_label, _ = calc_confidence(
-                      ticker, h
+                      ticker, h, path_map[h], base_close, vol_20d
+                  )
+                  lines.append(f"  · {trade_date}  {ccy}{med_close:.2f} ({pct:+.2f}%)  [{level} {score} | {prior_label}]")
+
+              lines.append("")
+
+          lines.append("说明：日期为交易日历推算；7日回测双杀比例偏低已适度封顶，不构成交易建议。")
+          report = "\n".join(lines)
+          print(report)
+
+          with open("kronos_cn_hk_report.md", "w", encoding="utf-8") as f:
+              f.write(report)
+
+          gmail_user = os.getenv("GMAIL_USER", "").strip()
+          gmail_pass = "".join(os.getenv("GMAIL_APP_PASSWORD", "").split())
+          if gmail_user and gmail_pass:
+              msg = MIMEText(report, "plain", "utf-8")
+              msg["Subject"] = f"Kronos 港股/A股日报 ({today})"
+              msg["From"] = gmail_user
+              msg["To"] = gmail_user
+              try:
+                  with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
+                      server.ehlo()
+                      server.login(gmail_user, gmail_pass)
+                      server.sendmail(gmail_user, [gmail_user], msg.as_string())
+                  print(f"Email sent successfully to {gmail_user}")
+              except Exception as e:
+                  print(f"Gmail 发送失败: {e}")
+                  raise
+          EOF
+      - name: Upload CN/HK report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kronos-cn-hk-report
+          path: kronos_cn_hk_report.md
