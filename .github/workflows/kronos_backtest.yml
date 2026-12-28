@@ -8,26 +8,30 @@ on:
         required: false
         default: "UNH,GOOG,MCD,COHR,ASTH,POET,MIRM,HRL,NVO,IREN,FN,VSH"
       model_repo:
-        description: "Kronos 模型仓库（默认切到 base）"
+        description: "Kronos 模型仓库（超时可改 NeoQuasar/Kronos-small）"
         required: false
-        default: "NeoQuasar/Kronos-base"
+        default: "NeoQuasar/Kronos-small"
       step_days:
         description: "历史回测步长（交易日）"
         required: false
-        default: "10"
+        default: "15"
       max_cutoffs:
         description: "每只股票最多评估几个历史切点"
         required: false
-        default: "6"
+        default: "4"
       sample_count:
         description: "每个切点多路径采样数（取中位数）"
         required: false
-        default: "10"
+        default: "3"
+      lookback:
+        description: "回顾 K 线数量"
+        required: false
+        default: "100"
 
 jobs:
   backtest:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -38,7 +42,7 @@ jobs:
           git clone --depth 1 https://github.com/shiyu-coder/Kronos.git /tmp/Kronos
           pip install -q -r /tmp/Kronos/requirements.txt
           pip install -q yfinance pandas_market_calendars
-      - name: Run rolling backtest (base + multi-path median + dual baseline)
+      - name: Run fast rolling backtest (1/3/7d, lookback=100)
         env:
           PYTHONPATH: /tmp/Kronos
           INPUT_TICKERS: ${{ inputs.tickers }}
@@ -47,9 +51,11 @@ jobs:
           STEP_DAYS: ${{ inputs.step_days }}
           MAX_CUTOFFS: ${{ inputs.max_cutoffs }}
           SAMPLE_COUNT: ${{ inputs.sample_count }}
+          LOOKBACK: ${{ inputs.lookback }}
         run: |
           python - <<'EOF'
           import os
+          import time
           import numpy as np
           import pandas as pd
           import yfinance as yf
@@ -57,13 +63,13 @@ jobs:
 
           raw = os.getenv("SECRET_HOLDINGS") or os.getenv("INPUT_TICKERS") or "UNH,GOOG,MCD,COHR,ASTH,POET,MIRM,HRL,NVO,IREN,FN,VSH"
           tickers = [t.strip().upper() for t in raw.split(",") if t.strip()]
-          model_repo = (os.getenv("MODEL_REPO") or "NeoQuasar/Kronos-base").strip()
-          step_days = max(1, int(os.getenv("STEP_DAYS", "10")))
-          max_cutoffs = max(1, int(os.getenv("MAX_CUTOFFS", "6")))
-          sample_count = max(1, int(os.getenv("SAMPLE_COUNT", "10")))
+          model_repo = (os.getenv("MODEL_REPO") or "NeoQuasar/Kronos-small").strip()
+          step_days = max(1, int(os.getenv("STEP_DAYS", "15")))
+          max_cutoffs = max(1, int(os.getenv("MAX_CUTOFFS", "4")))
+          sample_count = max(1, int(os.getenv("SAMPLE_COUNT", "3")))
+          lookback = max(30, int(os.getenv("LOOKBACK", "100")))
 
-          lookback = 200
-          horizons = [3, 7, 14]
+          horizons = [1, 3, 7]
           pred_len = max(horizons)
 
           def extract_median_close(preds, horizon_idx: int) -> float:
@@ -80,13 +86,15 @@ jobs:
 
           detail_rows = []
           summary_rows = []
+          start_t = time.time()
 
-          for ticker in tickers:
-              df = yf.download(ticker, period="2y", interval="1d", auto_adjust=False, progress=False)
+          for i, ticker in enumerate(tickers, 1):
+              t0 = time.time()
+              df = yf.download(ticker, period="1y", interval="1d", auto_adjust=False, progress=False)
               if isinstance(df.columns, pd.MultiIndex):
                   df.columns = df.columns.get_level_values(0)
               df = df.reset_index().dropna(subset=["Close"]).reset_index(drop=True)
-              if len(df) < lookback + pred_len + 25:
+              if len(df) < lookback + pred_len + 10:
                   continue
 
               df_input = pd.DataFrame({
@@ -126,11 +134,11 @@ jobs:
                       )
 
                       base_close = float(x_slice["close"].iloc[-1])
-                      past_close = float(x_slice["close"].iloc[-1 - min(h, len(x_slice) - 1)])
+                      past_idx = max(0, len(x_slice) - 1 - h)
+                      past_close = float(x_slice["close"].iloc[past_idx])
                       actual_close = float(y_slice["close"].iloc[h - 1])
                       pred_close = extract_median_close(preds, h - 1)
 
-                      # 动量延续基线：延续过去 h 日收益率
                       mom_ret = (base_close / past_close - 1.0) if past_close > 0 else 0.0
                       mom_close = base_close * (1.0 + mom_ret)
 
@@ -141,13 +149,9 @@ jobs:
                           dir_hits.append(1.0 if np.sign(pred_ret) == np.sign(actual_ret) else 0.0)
                           mom_dir_hits.append(1.0 if np.sign(mom_ret) == np.sign(actual_ret) else 0.0)
 
-                      pred_err = abs(pred_close - actual_close) / base_close
-                      hold_err = abs(actual_close - base_close) / base_close
-                      mom_err = abs(mom_close - actual_close) / base_close
-
-                      pred_errs.append(pred_err)
-                      hold_errs.append(hold_err)
-                      mom_errs.append(mom_err)
+                      pred_errs.append(abs(pred_close - actual_close) / base_close)
+                      hold_errs.append(abs(actual_close - base_close) / base_close)
+                      mom_errs.append(abs(mom_close - actual_close) / base_close)
 
                       detail_rows.append({
                           "ticker": ticker,
@@ -182,12 +186,14 @@ jobs:
                       "beats_both": (mae_pred < mae_hold) and (mae_pred < mae_mom),
                   })
 
+              print(f"[{i}/{len(tickers)}] {ticker} 完成，耗时 {time.time() - t0:.1f}s（累计 {time.time() - start_t:.1f}s）", flush=True)
+
           sum_df = pd.DataFrame(summary_rows)
           det_df = pd.DataFrame(detail_rows)
           sum_df.to_csv("backtest_summary.csv", index=False)
           det_df.to_csv("backtest_details.csv", index=False)
 
-          lines = [f"# Kronos 持仓历史滚动回测汇总（{model_repo}，采样 {sample_count} 条中位数）", ""]
+          lines = [f"# Kronos 持仓历史滚动回测汇总（{model_repo}，回顾 {lookback} 天，采样 {sample_count} 条中位数）", ""]
           if not sum_df.empty:
               agg = sum_df.groupby("horizon", as_index=False).agg(
                   avg_hit_rate=("hit_rate_%", "mean"),
@@ -214,7 +220,7 @@ jobs:
                   )
 
           report = "\n".join(lines)
-          print(report)
+          print(report, flush=True)
           with open("backtest_summary.md", "w", encoding="utf-8") as f:
               f.write(report)
           EOF
