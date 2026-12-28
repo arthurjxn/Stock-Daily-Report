@@ -1,0 +1,1439 @@
+name: Swing Strategy Historical Backtest
+
+on:
+  workflow_dispatch:
+    inputs:
+      start_date:
+        description: "Backtest start date (YYYY-MM-DD)"
+        required: true
+        default: "2018-01-01"
+        type: string
+      end_date:
+        description: "Backtest end date (YYYY-MM-DD)"
+        required: true
+        default: "2026-12-29"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install yfinance pandas numpy matplotlib
+
+      - name: Run historical backtest
+        env:
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+        run: |
+          python - <<'PY'
+          import os, time, random, warnings
+          from pathlib import Path
+          import numpy as np
+          import pandas as pd
+          import yfinance as yf
+          import matplotlib
+          matplotlib.use("Agg")
+          import matplotlib.pyplot as plt
+
+          warnings.filterwarnings("ignore")
+          OUT = Path("backtest_results")
+          OUT.mkdir(exist_ok=True)
+
+          START = pd.Timestamp(os.getenv("START_DATE", "2018-01-01"))
+          END = pd.Timestamp(os.getenv("END_DATE", "2026-12-29")) + pd.Timedelta(days=1)
+
+          INITIAL_CAPITAL = 10000.0
+          ORDER_BUDGET = 1000.0
+          RISK_PCT = 0.02
+          COST_BPS = 20.0
+          SLIPPAGE_BPS = 10.0
+          MAX_HOLD_DAYS = 10
+          STOP_ATR = 2.0
+          TARGET_ATR = 2.5
+          MIN_ADV_USD = 2_000_000
+          MAX_OPEN_POSITIONS = 10
+
+          TICKERS = """
+          UNH,GOOG,MCD,COHR,ASTH,HRL,MIRM,NVO,POET,CVS,VSH,IREN,FN,AAPL,AEHR,
+          RKLB,MSTR,BAC,EVAX,OMDA,NOK,ONDS,CRDO,RMBS,CMPX,ACMR,GRCE,SOUN,XE,OKLO,
+          QQQ,VOO,VPU,RKLX,POEL,AGLT,STX,TER,TEVA,WDNA,ANT,BE,MRNA,MO,MU,SNOW,CRM,
+          META,AVGO,MSFT,LLY,TSLA,WMT,V,JPM,XOM,JNJ,CSCO,
+          02618.HK,09961.HK,02041.HK,06106.HK,02249.HK,09615.HK,00522.HK,
+          03223.HK,09988.HK,02667.HK,09976.HK,00981.HK,06915.HK,
+          301583.SZ,600704.SS,688249.SS,300223.SZ,301308.SZ,002049.SZ,688981.SS
+          """
+
+          SYMBOLS = list(dict.fromkeys(
+              x.strip().upper()
+              for x in TICKERS.replace("\n", ",").split(",")
+              if x.strip()
+          ))
+
+          PROXY = {
+              "US": "SPY",
+              "HK": "2800.HK",
+              "CN": "510300.SS"
+          }
+
+          LEVERAGED = {"RKLX", "POEL"}
+          DEFENSIVE = {
+              "JNJ", "UNH", "CVS", "HRL", "MCD",
+              "WMT", "MO", "VPU", "XOM"
+          }
+          ETF = {"QQQ", "VOO", "VPU", "RKLX", "POEL"}
+
+          # IMPORTANT: verify board lots with HKEX / your broker.
+          # Do not guess. Leave as None until verified.
+          HK_LOT_SIZE = {
+              "02618.HK": None,
+              "09961.HK": None,
+              "02041.HK": None,
+              "06106.HK": None,
+              "02249.HK": None,
+              "09615.HK": None,
+              "00522.HK": None,
+              "03223.HK": None,
+              "09988.HK": None,
+              "02667.HK": None,
+              "09976.HK": None,
+              "00981.HK": None,
+              "06915.HK": None
+          }
+
+          # Approximate USD value of one unit of local currency.
+          FX_TO_USD = {
+              "US": 1.0,
+              "HK": 1/7.80,
+              "CN": 1/7.20
+          }
+
+          def market(s):
+              if s.endswith(".HK"):
+                  return "HK"
+              if s.endswith((".SS", ".SH", ".SZ")):
+                  return "CN"
+              return "US"
+
+          def fetch_history(symbol, start, end, retries=3):
+              last_error = None
+
+              for attempt in range(retries):
+                  try:
+                      df = yf.Ticker(symbol).history(
+                          start=start.strftime("%Y-%m-%d"),
+                          end=end.strftime("%Y-%m-%d"),
+                          interval="1d",
+                          auto_adjust=True,
+                          actions=False
+                      )
+
+                      if df is None or df.empty:
+                          raise ValueError("empty history")
+
+                      # Normalize to exchange-local calendar dates.
+                      # Strip timezone without shifting the local date.
+                      idx = pd.DatetimeIndex(df.index)
+
+                      if idx.tz is not None:
+                          idx = idx.tz_localize(None)
+
+                      df.index = idx.normalize()
+
+                      df = df[
+                          ~df.index.duplicated(keep="last")
+                      ].sort_index()
+
+                      df.columns = [
+                          str(c).title() for c in df.columns
+                      ]
+
+                      required = {
+                          "Open", "High", "Low", "Close", "Volume"
+                      }
+
+                      if not required.issubset(df.columns):
+                          raise ValueError("missing OHLCV columns")
+
+                      return df
+
+                  except Exception as exc:
+                      last_error = exc
+                      time.sleep(
+                          1.0 * (attempt + 1)
+                          + random.random() * 0.5
+                      )
+
+              raise last_error
+
+          def wilder(s, n=14):
+              return s.ewm(
+                  alpha=1/n,
+                  adjust=False,
+                  min_periods=n
+              ).mean()
+
+          def indicators(df):
+              c, h, l, o, v = (
+                  df[x].astype(float)
+                  for x in ["Close", "High", "Low", "Open", "Volume"]
+              )
+
+              delta = c.diff()
+
+              gain = wilder(delta.clip(lower=0))
+              loss = wilder((-delta).clip(lower=0))
+
+              rs = gain / loss.replace(0, np.nan)
+              rsi = 100 - 100/(1+rs)
+
+              rsi = rsi.mask(
+                  (loss == 0) & (gain > 0), 100
+              )
+              rsi = rsi.mask(
+                  (gain == 0) & (loss > 0), 0
+              )
+              rsi = rsi.mask(
+                  (gain == 0) & (loss == 0), 50
+              )
+
+              prev = c.shift(1)
+
+              tr = pd.concat(
+                  [
+                      h-l,
+                      (h-prev).abs(),
+                      (l-prev).abs()
+                  ],
+                  axis=1
+              ).max(axis=1)
+
+              atr = wilder(tr)
+
+              up = h.diff()
+              down = -l.diff()
+
+              plus = pd.Series(
+                  np.where(
+                      (up > down) & (up > 0),
+                      up,
+                      0.0
+                  ),
+                  index=df.index
+              )
+
+              minus = pd.Series(
+                  np.where(
+                      (down > up) & (down > 0),
+                      down,
+                      0.0
+                  ),
+                  index=df.index
+              )
+
+              pdi = (
+                  100*wilder(plus)
+                  / atr.replace(0, np.nan)
+              )
+
+              mdi = (
+                  100*wilder(minus)
+                  / atr.replace(0, np.nan)
+              )
+
+              dx = (
+                  100*(pdi-mdi).abs()
+                  / (pdi+mdi).replace(0, np.nan)
+              )
+
+              adx = wilder(dx)
+
+              ma20 = c.rolling(20).mean()
+              ma50 = c.rolling(50).mean()
+              ma200 = c.rolling(200).mean()
+
+              e12 = c.ewm(
+                  span=12,
+                  adjust=False
+              ).mean()
+
+              e26 = c.ewm(
+                  span=26,
+                  adjust=False
+              ).mean()
+
+              macd = e12-e26
+
+              hist = (
+                  macd
+                  - macd.ewm(
+                      span=9,
+                      adjust=False
+                  ).mean()
+              )
+
+              rvol = (
+                  v
+                  / v.rolling(20).mean().shift(1).replace(
+                      0, np.nan
+                  )
+              )
+
+              high20 = h.shift(1).rolling(20).max()
+
+              out = pd.DataFrame(index=df.index)
+
+              out["close"] = c
+              out["open"] = o
+              out["high"] = h
+              out["low"] = l
+
+              out["rsi"] = rsi
+              out["atr"] = atr
+              out["adx"] = adx
+
+              out["pdi"] = pdi
+              out["mdi"] = mdi
+
+              out["ma20"] = ma20
+              out["ma50"] = ma50
+              out["ma200"] = ma200
+
+              out["ma50_up"] = ma50 > ma50.shift(5)
+
+              out["hist"] = hist
+              out["hist_prev"] = hist.shift(1)
+              out["rsi_prev"] = rsi.shift(1)
+
+              out["rvol"] = rvol
+              out["high20"] = high20
+
+              out["bull"] = (
+                  (c > o)
+                  & (c >= c.shift(1))
+              )
+
+              out["below50_2"] = (
+                  (c < ma50)
+                  & (c.shift(1) < ma50.shift(1))
+              )
+
+              out["ma50dist"] = (c/ma50-1)*100
+              out["adv20"] = (c*v).rolling(20).mean()
+
+              return out
+
+          def classify_signals(s, z, regime, vix):
+              g = market(s)
+              p = z.close
+
+              panic = (
+                  g == "US"
+                  and pd.notna(vix)
+                  and vix >= 30
+              )
+
+              risk_off = (
+                  regime.get(g, "UNKNOWN") == "RISK_OFF"
+              )
+
+              defensive = s in DEFENSIVE
+
+              trend_ok = (
+                  bool(z.ma50_up)
+                  and p >= z.ma200
+              )
+
+              di_up = z.pdi > z.mdi
+              near50 = -3 <= z.ma50dist <= 3
+
+              qty_factor = (
+                  0.0 if panic and not defensive
+                  else 0.25 if panic and defensive
+                  else 0.25 if risk_off and not defensive
+                  else 0.5 if risk_off
+                  else 1.0
+              )
+
+              if qty_factor <= 0:
+                  return None
+
+              # Defensive candidates in panic are watch-only.
+              if panic and defensive:
+                  return None
+
+              if (
+                  near50
+                  and trend_ok
+                  and di_up
+                  and 35 <= z.rsi <= 55
+                  and z.rsi > z.rsi_prev
+                  and z.bull
+              ):
+                  return (
+                      "PULLBACK BUY",
+                      STOP_ATR,
+                      TARGET_ATR,
+                      qty_factor
+                  )
+
+              if (
+                  p > z.ma50
+                  and p > z.high20
+                  and z.rvol >= 1.2
+                  and 20 <= z.adx <= 40
+                  and z.rsi <= 70
+                  and di_up
+              ):
+                  return (
+                      "BREAKOUT WATCH",
+                      STOP_ATR,
+                      TARGET_ATR,
+                      qty_factor
+                  )
+
+              if (
+                  z.rsi < 28
+                  and z.hist > z.hist_prev
+                  and z.bull
+                  and trend_ok
+                  and di_up
+              ):
+                  return (
+                      "OVERSOLD REVERSAL WATCH",
+                      STOP_ATR,
+                      TARGET_ATR,
+                      qty_factor
+                  )
+
+              return None
+
+          def make_regimes(proxy_data):
+              regimes = {}
+
+              for g, df in proxy_data.items():
+                  x = indicators(df)
+                  ma50 = x["ma50"]
+
+                  up = (
+                      (x["close"] > ma50)
+                      & (ma50 > ma50.shift(5))
+                  )
+
+                  down = (
+                      (x["close"] < ma50)
+                      & (ma50 < ma50.shift(5))
+                  )
+
+                  state = pd.Series(
+                      "MIXED",
+                      index=x.index
+                  )
+
+                  state.loc[up] = "UPTREND"
+                  state.loc[down] = "RISK_OFF"
+
+                  regimes[g] = state
+
+              return regimes
+
+          print(
+              f"Downloading {len(SYMBOLS)} tickers "
+              f"from {START.date()} to {END.date()}..."
+          )
+
+          data = {}
+          errors = []
+
+          for i, s in enumerate(SYMBOLS, 1):
+              try:
+                  raw = fetch_history(
+                      s,
+                      START-pd.Timedelta(days=420),
+                      END
+                  )
+
+                  if len(raw) < 220:
+                      raise ValueError(
+                          f"only {len(raw)} rows; need 220+"
+                      )
+
+                  data[s] = indicators(raw)
+
+                  print(
+                      f"[{i}/{len(SYMBOLS)}] "
+                      f"OK {s} ({len(raw)} bars)"
+                  )
+
+              except Exception as exc:
+                  errors.append({
+                      "ticker": s,
+                      "error": f"{type(exc).__name__}: {exc}"
+                  })
+
+                  print(
+                      f"[{i}/{len(SYMBOLS)}] "
+                      f"ERROR {s}: {exc}"
+                  )
+
+              time.sleep(0.12)
+
+          proxy_data = {}
+
+          for g, p in PROXY.items():
+              try:
+                  proxy_data[g] = fetch_history(
+                      p,
+                      START-pd.Timedelta(days=420),
+                      END
+                  )
+
+              except Exception as exc:
+                  errors.append({
+                      "ticker": f"PROXY:{p}",
+                      "error": str(exc)
+                  })
+
+          regimes = make_regimes(proxy_data)
+
+          try:
+              vix_df = fetch_history(
+                  "^VIX",
+                  START-pd.Timedelta(days=420),
+                  END
+              )
+
+              vix = vix_df["Close"]
+
+          except Exception as exc:
+              vix = pd.Series(dtype=float)
+
+              errors.append({
+                  "ticker": "PROXY:^VIX",
+                  "error": str(exc)
+              })
+
+          signal_rows = []
+
+          for s, x in data.items():
+              g = market(s)
+              regime = regimes.get(g)
+
+              if regime is None:
+                  continue
+
+              dates = x.index[
+                  (x.index >= START)
+                  & (x.index < END)
+              ]
+
+              for date in dates:
+                  prior_regime = regime.loc[
+                      regime.index <= date
+                  ]
+
+                  if prior_regime.empty:
+                      continue
+
+                  state = prior_regime.iloc[-1]
+
+                  prior_vix = (
+                      vix.loc[vix.index <= date]
+                      if not vix.empty
+                      else pd.Series(dtype=float)
+                  )
+
+                  vix_value = (
+                      prior_vix.iloc[-1]
+                      if not prior_vix.empty
+                      else np.nan
+                  )
+
+                  row = x.loc[date]
+
+                  required = [
+                      "close", "open", "high", "low",
+                      "rsi", "rsi_prev", "atr", "adx",
+                      "pdi", "mdi", "ma50", "ma200",
+                      "ma50_up", "hist", "hist_prev",
+                      "rvol", "high20", "bull",
+                      "ma50dist", "adv20"
+                  ]
+
+                  if any(pd.isna(row[k]) for k in required):
+                      continue
+
+                  adv_usd = (
+                      float(row["adv20"])
+                      * FX_TO_USD[g]
+                  )
+
+                  if (
+                      not np.isfinite(adv_usd)
+                      or adv_usd < MIN_ADV_USD
+                  ):
+                      continue
+
+                  sig = classify_signals(
+                      s,
+                      row,
+                      {g: state},
+                      vix_value
+                  )
+
+                  if sig:
+                      signal_rows.append({
+                          "ticker": s,
+                          "market": g,
+                          "date": date,
+                          "signal": sig[0],
+                          "close": row.close,
+                          "atr": row.atr,
+                          "rsi": row.rsi,
+                          "adx": row.adx,
+                          "rvol": row.rvol,
+                          "regime": state,
+                          "qty_factor": sig[3],
+                          "adv_usd": adv_usd
+                      })
+
+          signals = pd.DataFrame(signal_rows)
+
+          if not signals.empty:
+              signals["date"] = pd.to_datetime(
+                  signals["date"]
+              )
+
+          signals.to_csv(
+              OUT/"signals.csv",
+              index=False
+          )
+
+          # Forward-return signal accuracy.
+          accuracy_rows = []
+
+          for _, sig in signals.iterrows():
+              s = sig.ticker
+              d = sig.date
+
+              x = data[s]
+              future = x.loc[x.index > d]
+
+              if future.empty:
+                  continue
+
+              entry_date = future.index[0]
+              entry = float(future.iloc[0]["open"])
+
+              if not np.isfinite(entry) or entry <= 0:
+                  continue
+
+              for horizon in (5, 10, 20):
+                  if len(future) < horizon:
+                      continue
+
+                  path = future.iloc[:horizon]
+
+                  exit_close = float(
+                      path.iloc[-1]["close"]
+                  )
+
+                  ret = (
+                      exit_close/entry-1
+                  )*100
+
+                  mfe = (
+                      float(path["high"].max())/entry-1
+                  )*100
+
+                  mae = (
+                      float(path["low"].min())/entry-1
+                  )*100
+
+                  accuracy_rows.append({
+                      "ticker": s,
+                      "market": sig.market,
+                      "signal_date": d,
+                      "entry_date": entry_date,
+                      "signal": sig.signal,
+                      "horizon_days": horizon,
+                      "entry_price": entry,
+                      "exit_close": exit_close,
+                      "return_pct": ret,
+                      "win": ret > 0,
+                      "MFE_pct": mfe,
+                      "MAE_pct": mae
+                  })
+
+          accuracy = pd.DataFrame(accuracy_rows)
+
+          accuracy.to_csv(
+              OUT/"signal_accuracy.csv",
+              index=False
+          )
+
+          # Portfolio simulation.
+          trades = []
+          equity_rows = []
+          missing_hk_lots = set()
+
+          cash = INITIAL_CAPITAL
+          open_positions = []
+
+          all_dates = sorted(
+              set().union(
+                  *(set(x.index) for x in data.values())
+              )
+          )
+
+          signal_map = {}
+
+          if not signals.empty:
+              for _, r in signals.sort_values(
+                  ["date", "ticker"]
+              ).iterrows():
+
+                  signal_map.setdefault(
+                      (r.ticker, r.date),
+                      []
+                  ).append(r)
+
+          for date in all_dates:
+
+              # Exit positions first.
+              # If stop and target are both touched on one daily bar,
+              # conservatively assume stop is hit first.
+              still_open = []
+
+              for pos in open_positions:
+                  x = data[pos["ticker"]]
+
+                  if date not in x.index:
+                      still_open.append(pos)
+                      continue
+
+                  bar = x.loc[date]
+                  pos["days"] += 1
+
+                  stop_hit = (
+                      float(bar.low) <= pos["stop"]
+                  )
+
+                  target_hit = (
+                      float(bar.high) >= pos["target"]
+                  )
+
+                  exit_price = None
+                  reason = None
+
+                  if stop_hit:
+                      exit_price = pos["stop"]
+                      reason = "STOP"
+
+                  elif target_hit:
+                      exit_price = pos["target"]
+                      reason = "TARGET"
+
+                  elif pos["days"] >= MAX_HOLD_DAYS:
+                      exit_price = float(bar.close)
+                      reason = "TIME"
+
+                  if exit_price is None:
+                      still_open.append(pos)
+                      continue
+
+                  exit_price *= (
+                      1-SLIPPAGE_BPS/10000
+                  )
+
+                  gross = (
+                      exit_price-pos["entry"]
+                  )*pos["shares"]
+
+                  fees = (
+                      pos["entry"]*pos["shares"]
+                      + exit_price*pos["shares"]
+                  )*COST_BPS/10000
+
+                  pnl = gross-fees
+
+                  cash += pos["notional"]+pnl
+
+                  trades.append({
+                      **pos,
+                      "exit_date": date,
+                      "exit_price": exit_price,
+                      "exit_reason": reason,
+                      "gross_pnl": gross,
+                      "fees": fees,
+                      "net_pnl": pnl,
+                      "return_pct": (
+                          pnl/pos["notional"]*100
+                      )
+                  })
+
+              open_positions = still_open
+
+              # Mark-to-market equity.
+              mtm = cash
+
+              for pos in open_positions:
+                  x = data[pos["ticker"]]
+
+                  if date in x.index:
+                      mtm += (
+                          float(x.loc[date].close)
+                          * pos["shares"]
+                      )
+
+              equity_rows.append({
+                  "date": date,
+                  "equity": mtm,
+                  "cash": cash,
+                  "open_positions": len(open_positions)
+              })
+
+              # Rank same-session entry candidates before allocating slots.
+              candidates = []
+
+              for s, x in data.items():
+                  prev_dates = x.index[
+                      x.index < date
+                  ]
+
+                  if len(prev_dates) == 0:
+                      continue
+
+                  signal_date = prev_dates[-1]
+                  key = (s, signal_date)
+
+                  if key not in signal_map:
+                      continue
+
+                  if any(
+                      p["ticker"] == s
+                      for p in open_positions
+                  ):
+                      continue
+
+                  sig = signal_map[key][0]
+
+                  signal_rank = {
+                      "PULLBACK BUY": 0,
+                      "BREAKOUT WATCH": 1,
+                      "OVERSOLD REVERSAL WATCH": 2
+                  }.get(sig.signal, 9)
+
+                  candidates.append((
+                      signal_rank,
+                      -float(sig.adv_usd),
+                      s,
+                      x,
+                      signal_date,
+                      sig
+                  ))
+
+              candidates.sort(
+                  key=lambda z: (
+                      z[0], z[1], z[2]
+                  )
+              )
+
+              for _, _, s, x, signal_date, sig in candidates:
+
+                  if len(open_positions) >= MAX_OPEN_POSITIONS:
+                      break
+
+                  bar = x.loc[date]
+
+                  entry_raw = float(bar.open)
+                  atr = float(sig.atr)
+
+                  if (
+                      not np.isfinite(entry_raw)
+                      or entry_raw <= 0
+                      or not np.isfinite(atr)
+                      or atr <= 0
+                  ):
+                      continue
+
+                  entry = entry_raw*(
+                      1+SLIPPAGE_BPS/10000
+                  )
+
+                  g = sig.market
+                  fx = FX_TO_USD[g]
+                  regime_mult = float(sig.qty_factor)
+
+                  risk_cash_local = (
+                      ORDER_BUDGET
+                      * RISK_PCT
+                      * regime_mult
+                      / fx
+                  )
+
+                  risk_shares = int(
+                      risk_cash_local
+                      // (STOP_ATR*atr)
+                  )
+
+                  budget_local = (
+                      ORDER_BUDGET
+                      * regime_mult
+                      / fx
+                  )
+
+                  if g == "CN":
+                      budget_shares = (
+                          int(budget_local//entry//100)
+                          * 100
+                      )
+
+                  elif g == "HK":
+                      lot = HK_LOT_SIZE.get(s)
+
+                      if not lot or int(lot) <= 0:
+                          missing_hk_lots.add(s)
+                          continue
+
+                      lot = int(lot)
+
+                      budget_shares = (
+                          int(
+                              budget_local//(entry*lot)
+                          )*lot
+                      )
+
+                  else:
+                      budget_shares = int(
+                          budget_local//entry
+                      )
+
+                  shares = max(
+                      0,
+                      min(risk_shares, budget_shares)
+                  )
+
+                  if s in LEVERAGED:
+                      shares = int(shares*0.5)
+
+                  notional = shares*entry
+
+                  if (
+                      shares <= 0
+                      or notional > cash
+                      or notional <= 0
+                  ):
+                      continue
+
+                  cash -= notional
+
+                  open_positions.append({
+                      "ticker": s,
+                      "market": g,
+                      "signal": sig.signal,
+                      "signal_date": signal_date,
+                      "entry_date": date,
+                      "entry": entry,
+                      "shares": shares,
+                      "notional": notional,
+                      "stop": entry-STOP_ATR*atr,
+                      "target": entry+TARGET_ATR*atr,
+                      "atr_signal": atr,
+                      "days": 0,
+                      "qty_factor": regime_mult
+                  })
+
+          # Close remaining positions at end of test.
+          for pos in open_positions:
+              x = data[pos["ticker"]]
+
+              last_date = x.index[-1]
+
+              exit_price = (
+                  float(x.iloc[-1].close)
+                  *(1-SLIPPAGE_BPS/10000)
+              )
+
+              gross = (
+                  exit_price-pos["entry"]
+              )*pos["shares"]
+
+              fees = (
+                  pos["entry"]*pos["shares"]
+                  + exit_price*pos["shares"]
+              )*COST_BPS/10000
+
+              pnl = gross-fees
+
+              # Restore cash after liquidation.
+              cash += pos["notional"]+pnl
+
+              trades.append({
+                  **pos,
+                  "exit_date": last_date,
+                  "exit_price": exit_price,
+                  "exit_reason": "END_OF_TEST",
+                  "gross_pnl": gross,
+                  "fees": fees,
+                  "net_pnl": pnl,
+                  "return_pct": (
+                      pnl/pos["notional"]*100
+                  )
+              })
+
+          # Reconcile final equity after force-closing positions.
+          if equity_rows:
+              equity_rows[-1]["cash"] = cash
+              equity_rows[-1]["equity"] = cash
+              equity_rows[-1]["open_positions"] = 0
+
+          trade_df = pd.DataFrame(trades)
+
+          trade_df.to_csv(
+              OUT/"trade_history.csv",
+              index=False
+          )
+
+          equity = pd.DataFrame(equity_rows)
+
+          if not equity.empty:
+              equity["date"] = pd.to_datetime(
+                  equity["date"]
+              )
+
+              equity = (
+                  equity.drop_duplicates("date")
+                  .sort_values("date")
+              )
+
+              equity["peak"] = (
+                  equity["equity"].cummax()
+              )
+
+              equity["drawdown_pct"] = (
+                  equity["equity"]/equity["peak"]-1
+              )*100
+
+          equity.to_csv(
+              OUT/"equity_curve.csv",
+              index=False
+          )
+
+          def summarize(group):
+              r = group["return_pct"].dropna()
+
+              wins = r[r > 0]
+              losses = r[r <= 0]
+
+              pf = (
+                  wins.sum()/abs(losses.sum())
+                  if len(losses) and losses.sum()!=0
+                  else np.nan
+              )
+
+              return pd.Series({
+                  "trades": len(r),
+                  "win_rate_pct": (
+                      (r > 0).mean()*100
+                      if len(r) else np.nan
+                  ),
+                  "avg_return_pct": (
+                      r.mean() if len(r) else np.nan
+                  ),
+                  "median_return_pct": (
+                      r.median() if len(r) else np.nan
+                  ),
+                  "avg_win_pct": (
+                      wins.mean() if len(wins) else np.nan
+                  ),
+                  "avg_loss_pct": (
+                      losses.mean() if len(losses) else np.nan
+                  ),
+                  "profit_factor": pf,
+                  "net_pnl": (
+                      group["net_pnl"].sum()
+                      if len(group) else 0
+                  )
+              })
+
+          if not trade_df.empty:
+              by_signal = (
+                  trade_df.groupby("signal")
+                  .apply(
+                      summarize,
+                      include_groups=False
+                  )
+                  .reset_index()
+              )
+
+              by_market = (
+                  trade_df.groupby("market")
+                  .apply(
+                      summarize,
+                      include_groups=False
+                  )
+                  .reset_index()
+              )
+
+          else:
+              by_signal = pd.DataFrame()
+              by_market = pd.DataFrame()
+
+          by_signal.to_csv(
+              OUT/"strategy_by_signal.csv",
+              index=False
+          )
+
+          by_market.to_csv(
+              OUT/"strategy_by_market.csv",
+              index=False
+          )
+
+          if not accuracy.empty:
+              accuracy_summary = (
+                  accuracy.groupby(
+                      ["signal", "horizon_days"]
+                  )
+                  .agg(
+                      observations=("return_pct", "count"),
+                      win_rate_pct=(
+                          "win",
+                          lambda x: x.mean()*100
+                      ),
+                      avg_return_pct=(
+                          "return_pct", "mean"
+                      ),
+                      median_return_pct=(
+                          "return_pct", "median"
+                      ),
+                      avg_MFE_pct=("MFE_pct", "mean"),
+                      avg_MAE_pct=("MAE_pct", "mean")
+                  )
+                  .reset_index()
+              )
+
+          else:
+              accuracy_summary = pd.DataFrame()
+
+          accuracy_summary.to_csv(
+              OUT/"signal_accuracy_summary.csv",
+              index=False
+          )
+
+          # Benchmark comparison.
+          benchmark_rows = []
+
+          for ticker in ("SPY", "QQQ"):
+              try:
+                  b = fetch_history(
+                      ticker,
+                      START,
+                      END
+                  )
+
+                  c = b["Close"].dropna()
+
+                  if len(c) > 1:
+                      benchmark_rows.append({
+                          "benchmark": ticker,
+                          "start": c.index[0],
+                          "end": c.index[-1],
+                          "total_return_pct": (
+                              c.iloc[-1]/c.iloc[0]-1
+                          )*100
+                      })
+
+              except Exception as exc:
+                  errors.append({
+                      "ticker": f"BENCHMARK:{ticker}",
+                      "error": str(exc)
+                  })
+
+          pd.DataFrame(
+              benchmark_rows
+          ).to_csv(
+              OUT/"benchmark_comparison.csv",
+              index=False
+          )
+
+          pd.DataFrame(errors).to_csv(
+              OUT/"data_errors.csv",
+              index=False
+          )
+
+          total_return = (
+              (
+                  equity["equity"].iloc[-1]
+                  / INITIAL_CAPITAL-1
+              )*100
+              if not equity.empty
+              else np.nan
+          )
+
+          max_dd = (
+              equity["drawdown_pct"].min()
+              if not equity.empty
+              else np.nan
+          )
+
+          # Summary metrics.
+          if not equity.empty:
+              daily_returns = (
+                  equity["equity"].pct_change().dropna()
+              )
+
+              elapsed_days = max(
+                  1,
+                  (
+                      pd.Timestamp(equity["date"].iloc[-1])
+                      - pd.Timestamp(equity["date"].iloc[0])
+                  ).days
+              )
+
+              years = elapsed_days/365.25
+
+              annualized_return = (
+                  (
+                      equity["equity"].iloc[-1]
+                      / INITIAL_CAPITAL
+                  )**(1/years)-1
+              )*100 if (
+                  years > 0
+                  and equity["equity"].iloc[-1] > 0
+              ) else np.nan
+
+              sharpe = (
+                  daily_returns.mean()
+                  / daily_returns.std()
+                  * np.sqrt(252)
+                  if (
+                      len(daily_returns) > 1
+                      and daily_returns.std() > 0
+                  )
+                  else np.nan
+              )
+
+          else:
+              annualized_return = np.nan
+              sharpe = np.nan
+
+          summary_row = {
+              "start_date": str(START.date()),
+              "end_date_exclusive": str(END.date()),
+              "initial_capital": INITIAL_CAPITAL,
+              "final_equity": (
+                  float(equity["equity"].iloc[-1])
+                  if not equity.empty
+                  else np.nan
+              ),
+              "total_return_pct": total_return,
+              "annualized_return_pct": annualized_return,
+              "max_drawdown_pct": max_dd,
+              "sharpe_daily_252": sharpe,
+              "closed_trades": len(trade_df),
+              "win_rate_pct": (
+                  float(
+                      (trade_df["net_pnl"] > 0).mean()*100
+                  )
+                  if not trade_df.empty
+                  else np.nan
+              ),
+              "total_net_pnl": (
+                  float(trade_df["net_pnl"].sum())
+                  if not trade_df.empty
+                  else 0.0
+              ),
+              "total_fees": (
+                  float(trade_df["fees"].sum())
+                  if not trade_df.empty
+                  else 0.0
+              ),
+              "missing_hk_lot_symbols": ";".join(
+                  sorted(missing_hk_lots)
+              ),
+              "data_error_count": len(errors)
+          }
+
+          pd.DataFrame(
+              [summary_row]
+          ).to_csv(
+              OUT/"summary.csv",
+              index=False
+          )
+
+          pd.DataFrame([
+              {
+                  "ticker": x,
+                  "reason": "HK board lot not configured"
+              }
+              for x in sorted(missing_hk_lots)
+          ]).to_csv(
+              OUT/"hk_lot_configuration_needed.csv",
+              index=False
+          )
+
+          # Equity curve and drawdown charts.
+          if not equity.empty:
+              plt.figure(figsize=(11,5))
+
+              plt.plot(
+                  equity["date"],
+                  equity["equity"],
+                  label="Strategy equity"
+              )
+
+              plt.axhline(
+                  INITIAL_CAPITAL,
+                  linestyle="--",
+                  label="Initial capital"
+              )
+
+              plt.title(
+                  "Swing Strategy Backtest Equity Curve"
+              )
+
+              plt.xlabel("Date")
+              plt.ylabel("Equity (USD)")
+              plt.legend()
+              plt.tight_layout()
+
+              plt.savefig(
+                  OUT/"equity_curve.png",
+                  dpi=140
+              )
+
+              plt.close()
+
+              plt.figure(figsize=(11,4))
+
+              plt.fill_between(
+                  equity["date"],
+                  equity["drawdown_pct"],
+                  0
+              )
+
+              plt.title("Drawdown")
+              plt.xlabel("Date")
+              plt.ylabel("Drawdown (%)")
+              plt.tight_layout()
+
+              plt.savefig(
+                  OUT/"drawdown.png",
+                  dpi=140
+              )
+
+              plt.close()
+
+          final_equity = (
+              f"${equity['equity'].iloc[-1]:,.2f}"
+              if not equity.empty
+              else "N/A"
+          )
+
+          # HTML report.
+          report = f"""
+          <html>
+          <head>
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <style>
+          body{{font-family:Arial;margin:18px;color:#222}}
+          table{{border-collapse:collapse;width:100%;font-size:13px}}
+          td,th{{border:1px solid #ddd;padding:7px;text-align:left}}
+          th{{background:#f2f2f2}}
+          .warn{{background:#fff4ce;padding:10px;border-radius:6px}}
+          </style>
+          </head>
+          <body>
+
+          <h1>Historical Swing Strategy Backtest</h1>
+
+          <p>
+          Period: {START.date()} to {END.date()} (end exclusive)
+          </p>
+
+          <div class="warn">
+          Research warning: Yahoo Finance data, approximate FX,
+          estimated costs and daily OHLC execution assumptions.
+          Not a guarantee of future performance.
+          Daily bars cannot reveal whether stop or target was hit first;
+          this engine conservatively assumes stop first if both are touched.
+          HK tickers only enter the portfolio simulation when their
+          verified board lot is filled in HK_LOT_SIZE.
+          </div>
+
+          <h2>Portfolio simulation</h2>
+
+          <p>
+          Initial capital: ${INITIAL_CAPITAL:,.0f}<br>
+          Final marked equity: {final_equity}<br>
+          Total return: {total_return:.2f}%<br>
+          Max drawdown: {max_dd:.2f}%
+          </p>
+
+          <h2>Signal accuracy</h2>
+          {accuracy_summary.to_html(index=False) if not accuracy_summary.empty else '<p>No signals.</p>'}
+
+          <h2>Strategy by signal</h2>
+          {by_signal.to_html(index=False) if not by_signal.empty else '<p>No closed trades.</p>'}
+
+          <h2>Strategy by market</h2>
+          {by_market.to_html(index=False) if not by_market.empty else '<p>No closed trades.</p>'}
+
+          <h2>Benchmarks</h2>
+          {pd.DataFrame(benchmark_rows).to_html(index=False)}
+
+          <h2>Summary</h2>
+          {pd.DataFrame([summary_row]).to_html(index=False)}
+
+          <h2>HK lot configuration required</h2>
+          {pd.DataFrame([
+              {"ticker": x, "reason": "HK board lot not configured"}
+              for x in sorted(missing_hk_lots)
+          ]).to_html(index=False) if missing_hk_lots else '<p>None.</p>'}
+
+          <h2>Data errors</h2>
+          {pd.DataFrame(errors).to_html(index=False) if errors else '<p>None.</p>'}
+
+          <p>
+          See CSV files for full trade-by-trade records
+          and raw signal observations.
+          </p>
+
+          </body>
+          </html>
+          """
+
+          (OUT/"backtest_report.html").write_text(
+              report,
+              encoding="utf-8"
+          )
+
+          print("Backtest complete.")
+          print(f"Signals: {len(signals)}")
+          print(f"Accuracy observations: {len(accuracy)}")
+          print(f"Closed trades: {len(trade_df)}")
+          print(f"Final equity: {final_equity}")
+          print(f"Max drawdown: {max_dd}")
+
+          PY
+
+      - name: Upload backtest results
+        uses: actions/upload-artifact@v4
+        with:
+          name: swing-backtest-results
+          path: backtest_results/
+          if-no-files-found: error
+          retention-days: 90
