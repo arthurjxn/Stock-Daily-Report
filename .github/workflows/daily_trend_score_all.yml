@@ -1,0 +1,353 @@
+name: Daily 4-Layer Trend Score Report (All Markets)
+
+on:
+  schedule:
+    # 新加坡时间每日 06:00 = UTC 22:00
+    - cron: "0 22 * * *"
+  workflow_dispatch:
+    inputs:
+      tickers:
+        description: "可选：覆盖股票代码列表（逗号分隔）"
+        required: false
+        default: ""
+
+jobs:
+  score-and-email:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install --no-cache-dir yfinance pandas numpy
+
+      - name: Run 4-layer trend scoring & send Gmail
+        env:
+          INPUT_TICKERS: ${{ inputs.tickers }}
+          SECRET_HOLDINGS: ${{ secrets.ALL_HOLDINGS }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          MIN_ADV_USD_EQUIV: "2000000"
+        run: |
+          python - <<'EOF'
+          import datetime as dt
+          import os
+          import smtplib
+          from email.mime.multipart import MIMEMultipart
+          from email.mime.text import MIMEText
+          import numpy as np
+          import pandas as pd
+          import yfinance as yf
+
+          DEFAULT_TICKERS = (
+              "UNH,GOOG,MCD,COHR,ASTH,HRL,MIRM,NVO,POET,CVS,VSH,IREN,FN,AAPL,AEHR,"
+              "RKLB,MSTR,BAC,EVAX,OMDA,NOK,ONDS,CRDO,RMBS,CMPX,ACMR,GRCE,SOUN,XE,OKLO,"
+              "QQQ,VOO,VPU,RKLX,POEL,"
+              "02618.HK,09961.HK,02041.HK,06106.HK,02249.HK,09615.HK,00522.HK,"
+              "03223.HK,09988.HK,02667.HK,09976.HK,00981.HK,06915.HK,"
+              "301583.SZ,600704.SH,688249.SH,300223.SZ,301308.SZ,002049.SZ,688981.SH"
+          )
+
+          ETF_TICKERS = {"QQQ", "VOO", "VPU"}
+          LEV_ETF_TICKERS = {"RKLX", "POEL"}
+
+          def market_group(symbol: str) -> str:
+              if symbol.endswith(".HK"):
+                  return "HK"
+              if symbol.endswith((".SS", ".SZ")):
+                  return "CN"
+              return "US"
+
+          def currency_symbol(symbol: str) -> str:
+              grp = market_group(symbol)
+              return "HK$" if grp == "HK" else ("¥" if grp == "CN" else "$")
+
+          def calc_rsi(series: pd.Series, period: int = 14) -> pd.Series:
+              delta = series.diff()
+              gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
+              loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
+              rs = gain / loss.replace(0, np.nan)
+              return 100 - (100 / (1 + rs))
+
+          def calc_adx(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> pd.Series:
+              up_move = high.diff()
+              down_move = -low.diff()
+              plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
+              minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
+              tr = pd.concat(
+                  [high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()],
+                  axis=1,
+              ).max(axis=1)
+              atr = tr.ewm(alpha=1 / period, adjust=False).mean()
+              plus_di = 100 * pd.Series(plus_dm, index=close.index).ewm(alpha=1 / period, adjust=False).mean() / atr
+              minus_di = 100 * pd.Series(minus_dm, index=close.index).ewm(alpha=1 / period, adjust=False).mean() / atr
+              dx = 100 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)
+              return dx.ewm(alpha=1 / period, adjust=False).mean()
+
+          def calc_atr_pct(high: pd.Series, low: pd.Series, close: pd.Series, period: int = 14) -> pd.Series:
+              tr = pd.concat(
+                  [high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()],
+                  axis=1,
+              ).max(axis=1)
+              atr = tr.ewm(alpha=1 / period, adjust=False).mean()
+              return (atr / close.replace(0, np.nan)) * 100
+
+          def get_vix_regime() -> tuple[str, float, float, float]:
+              try:
+                  vix_df = yf.download("^VIX", period="6mo", interval="1d", progress=False, auto_adjust=False)
+                  if isinstance(vix_df.columns, pd.MultiIndex):
+                      vix_df.columns = vix_df.columns.get_level_values(0)
+                  close = vix_df["Close"].dropna()
+                  if len(close) < 20:
+                      return "normal", 0.7, 18.0, 18.0
+                  vix_now = float(close.iloc[-1])
+                  vix_ma60 = float(close.tail(60).mean())
+                  if vix_now > 25 or vix_now > vix_ma60 * 1.25:
+                      return "panic", 0.35, vix_now, vix_ma60
+                  if vix_now < 16 and vix_now <= vix_ma60:
+                      return "low_vol", 1.0, vix_now, vix_ma60
+                  return "normal", 0.7, vix_now, vix_ma60
+              except Exception:
+                  return "normal", 0.7, 18.0, 18.0
+
+          def get_days_to_earnings(ticker_obj: yf.Ticker) -> int | None:
+              try:
+                  cal = ticker_obj.calendar
+                  if not cal or "Earnings Date" not in cal:
+                      return None
+                  ed = cal["Earnings Date"]
+                  if isinstance(ed, (list, tuple)) and len(ed) > 0:
+                      ed = ed[0]
+                  ed_date = pd.to_datetime(ed).date()
+                  today_utc = dt.datetime.now(dt.timezone.utc).date()
+                  return (ed_date - today_utc).days
+              except Exception:
+                  return None
+
+          def score_ticker(symbol: str, regime: str, k_regime: float, min_adv_usd_eq: float) -> dict:
+              try:
+                  t = yf.Ticker(symbol)
+                  df = t.history(period="18mo", interval="1d", auto_adjust=True)
+                  if df.empty or len(df) < 210:
+                      return {"ticker": symbol, "status": "insufficient_data"}
+
+                  close = df["Close"].astype(float)
+                  high = df["High"].astype(float)
+                  low = df["Low"].astype(float)
+                  open_p = df["Open"].astype(float)
+                  vol = df["Volume"].astype(float)
+
+                  ma50 = close.rolling(50).mean()
+                  ma200 = close.rolling(200).mean()
+
+                  ema12 = close.ewm(span=12, adjust=False).mean()
+                  ema26 = close.ewm(span=26, adjust=False).mean()
+                  dif = ema12 - ema26
+                  dea = dif.ewm(span=9, adjust=False).mean()
+                  hist = dif - dea
+
+                  rsi = calc_rsi(close, 14)
+                  adx = calc_adx(high, low, close, 14)
+                  atr_pct = calc_atr_pct(high, low, close, 14)
+
+                  rvol = vol / vol.rolling(20).mean().replace(0, np.nan)
+                  obv = (np.sign(close.diff().fillna(0)) * vol).cumsum()
+                  obv_new_high = bool(obv.iloc[-1] >= obv.tail(20).max())
+
+                  c_now = float(close.iloc[-1])
+                  c_prev = float(close.iloc[-2])
+                  chg_1d = (c_now / c_prev - 1) * 100
+                  rsi_now = float(rsi.iloc[-1])
+                  adx_now = float(adx.iloc[-1]) if pd.notna(adx.iloc[-1]) else 20.0
+                  atr_now = float(atr_pct.iloc[-1]) if pd.notna(atr_pct.iloc[-1]) else 2.5
+                  rvol_now = float(rvol.iloc[-1]) if pd.notna(rvol.iloc[-1]) else 1.0
+
+                  # 换算美元等值日均成交额用于流动性过滤
+                  adv_20_local = float((close * vol).rolling(20).mean().iloc[-1])
+                  grp = market_group(symbol)
+                  fx_to_usd = 1 / 7.8 if grp == "HK" else (1 / 7.2 if grp == "CN" else 1.0)
+                  adv_20_usd = adv_20_local * fx_to_usd
+
+                  # 跳空检测
+                  gap_pct = float((open_p.iloc[-1] / c_prev - 1) * 100)
+                  reclaimed_half_gap = True
+                  if gap_pct < 0:
+                      mid = (c_prev + float(open_p.iloc[-1])) / 2
+                      reclaimed_half_gap = bool(c_now >= mid)
+
+                  # 趋势打分（MACD + MA50/200 + RSI + RVOL/OBV）
+                  score = 0.0
+                  if dif.iloc[-1] > dea.iloc[-1] and hist.iloc[-1] > 0:
+                      score += 1.0
+                  elif dif.iloc[-1] < dea.iloc[-1] and hist.iloc[-1] < 0:
+                      score -= 1.0
+
+                  if hist.iloc[-1] > hist.iloc[-2] > hist.iloc[-3]:
+                      score += 0.5
+                  elif hist.iloc[-1] < hist.iloc[-2] < hist.iloc[-3]:
+                      score -= 0.5
+
+                  if c_now > ma200.iloc[-1] and ma200.iloc[-1] >= ma200.iloc[-6]:
+                      score += 0.75
+                  elif c_now < ma200.iloc[-1] and ma200.iloc[-1] < ma200.iloc[-6]:
+                      score -= 0.75
+
+                  score += 0.25 if c_now > ma50.iloc[-1] else -0.25
+
+                  if regime != "panic" and score > 0 and rsi_now > 80:
+                      score -= 0.5
+                  elif regime == "panic" and rsi_now < 25 and hist.iloc[-1] > hist.iloc[-2]:
+                      score += 0.5
+
+                  if rvol_now >= 1.3 and obv_new_high and score > 0:
+                      score += 0.25
+                  elif rvol_now < 0.7 and score > 0:
+                      score -= 0.25
+
+                  adx_factor = 1.0 if adx_now >= 25 else (0.6 if adx_now >= 20 else 0.25)
+                  vol_scale = min(1.0, 2.5 / max(atr_now, 0.5))
+                  max_w = 0.25 if symbol in LEV_ETF_TICKERS else (0.6 if symbol in ETF_TICKERS else 1.0)
+                  weight = min(max_w, k_regime * vol_scale * (max(0.0, score) * adx_factor / 2.5))
+
+                  # 流动性 & 财报窗口 & 跳空冷却
+                  status = "normal"
+                  event_mult = 1.0
+                  if adv_20_usd < min_adv_usd_eq:
+                      status = "illiquid_skip"
+                      weight = 0.0
+
+                  dte = None
+                  if grp == "US" and symbol not in ETF_TICKERS and symbol not in LEV_ETF_TICKERS:
+                      dte = get_days_to_earnings(t)
+                      if dte is not None and -5 <= dte <= 2:
+                          event_mult = min(event_mult, 0.5)
+                          status = f"earnings_window({dte}d)"
+                          if score > 0:
+                              score -= 0.5
+
+                  gap_threshold = max(2.0 * atr_now, 4.0)
+                  if abs(gap_pct) >= gap_threshold:
+                      if gap_pct < 0 and not reclaimed_half_gap:
+                          event_mult = min(event_mult, 0.25)
+                          status = "down_gap_cooldown"
+                      elif gap_pct > 0:
+                          event_mult = min(event_mult, 0.75)
+                          status = "up_gap_digest"
+
+                  final_weight = 0.0 if score <= 0.5 else round(weight * event_mult, 2)
+                  if score >= 1.5:
+                      signal = "偏多"
+                  elif score >= 0.5:
+                      signal = "轻多"
+                  elif score <= -1.0:
+                      signal = "偏空"
+                  else:
+                      signal = "观望"
+
+                  tags = [grp]
+                  if symbol in LEV_ETF_TICKERS:
+                      tags.append("LEV-ETF")
+                  elif symbol in ETF_TICKERS:
+                      tags.append("ETF")
+
+                  return {
+                      "ticker": symbol,
+                      "tags": "/".join(tags),
+                      "ccy": currency_symbol(symbol),
+                      "close": round(c_now, 2),
+                      "chg_1d": round(chg_1d, 2),
+                      "score": round(score, 2),
+                      "signal": signal,
+                      "weight": final_weight,
+                      "rsi": round(rsi_now, 1),
+                      "adx": round(adx_now, 1),
+                      "rvol": round(rvol_now, 2),
+                      "atr_pct": round(atr_now, 2),
+                      "dte": "" if dte is None else dte,
+                      "status": status,
+                  }
+              except Exception as e:
+                  return {"ticker": symbol, "status": f"error: {e}"}
+
+          raw = (
+              os.getenv("INPUT_TICKERS", "").strip()
+              or os.getenv("SECRET_HOLDINGS", "").strip()
+              or DEFAULT_TICKERS
+          )
+          tickers = []
+          for x in raw.split(","):
+              sym = x.strip().upper()
+              if sym and sym not in tickers:
+                  tickers.append(sym)
+
+          min_adv_usd = float(os.getenv("MIN_ADV_USD_EQUIV", "2000000"))
+          regime, k_regime, vix_now, vix_ma60 = get_vix_regime()
+          rows = [score_ticker(sym, regime, k_regime, min_adv_usd) for sym in tickers]
+
+          sgt_now = dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
+          stamp = sgt_now.strftime("%Y-%m-%d %H:%M SGT")
+
+          trs = []
+          for r in rows:
+              if "close" not in r:
+                  trs.append(f"<tr><td><b>{r['ticker']}</b></td><td colspan='11'>{r['status']}</td></tr>")
+                  continue
+              color = "#0b8043" if r["score"] >= 1.0 else ("#d93025" if r["score"] <= -1.0 else "#5f6368")
+              trs.append(
+                  f"<tr>"
+                  f"<td><b>{r['ticker']}</b> <small>({r['tags']})</small></td>"
+                  f"<td>{r['ccy']}{r['close']}</td>"
+                  f"<td>{r['chg_1d']:+.2f}%</td>"
+                  f"<td style='color:{color};font-weight:bold'>{r['score']:+.2f}</td>"
+                  f"<td style='color:{color}'>{r['signal']}</td>"
+                  f"<td>{r['weight']*100:.0f}%</td>"
+                  f"<td>{r['rsi']}</td>"
+                  f"<td>{r['adx']}</td>"
+                  f"<td>{r['rvol']}x</td>"
+                  f"<td>{r['atr_pct']}%</td>"
+                  f"<td>{r['dte']}</td>"
+                  f"<td>{r['status']}</td>"
+                  f"</tr>"
+              )
+
+          html = f"""
+          <html><body style="font-family:Arial,sans-serif;font-size:13px;">
+            <h3>四层趋势打分日报 ({stamp})</h3>
+            <p><b>VIX 状态：</b>{regime.upper()} (K={k_regime}) &nbsp;|&nbsp; VIX={vix_now:.2f} / MA60={vix_ma60:.2f} &nbsp;|&nbsp; 标的数量={len(tickers)}</p>
+            <table border="1" cellpadding="6" cellspacing="0" style="border-collapse:collapse;border-color:#ddd;">
+              <thead style="background:#f5f5f5;">
+                <tr>
+                  <th>代码</th><th>收盘</th><th>日涨跌</th><th>总分</th><th>信号</th>
+                  <th>建议仓位</th><th>RSI</th><th>ADX</th><th>RVOL</th><th>ATR%</th>
+                  <th>财报(天)</th><th>风控状态</th>
+                </tr>
+              </thead>
+              <tbody>{''.join(trs)}</tbody>
+            </table>
+            <p style="color:#666;font-size:12px;">注：无 Kronos 预测；含美/港/A 股、ETF 与杠杆 ETF 风险封顶，不构成投资建议。</p>
+          </body></html>
+          """
+
+          gmail_user = os.getenv("GMAIL_USER", "").strip()
+          gmail_pass = "".join(os.getenv("GMAIL_APP_PASSWORD", "").split())
+          email_to = (os.getenv("EMAIL_TO", "").strip() or gmail_user)
+          if gmail_user and gmail_pass:
+              msg = MIMEMultipart("alternative")
+              msg["Subject"] = f"[4层趋势打分] {sgt_now.strftime('%Y-%m-%d')} VIX={vix_now:.1f}"
+              msg["From"] = gmail_user
+              msg["To"] = email_to
+              msg.attach(MIMEText(html, "html", "utf-8"))
+              recipients = [x.strip() for x in email_to.split(",") if x.strip()]
+              with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
+                  server.ehlo()
+                  server.login(gmail_user, gmail_pass)
+                  server.sendmail(gmail_user, recipients, msg.as_string())
+              print(f"Email sent to {recipients}")
+          EOF
