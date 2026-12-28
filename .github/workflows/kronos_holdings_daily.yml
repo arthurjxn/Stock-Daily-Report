@@ -1,4 +1,4 @@
-name: Kronos US Holdings Trend Radar
+name: Kronos US Holdings Daily Report (1/3/7d + Backtest Confidence)
 
 on:
   schedule:
@@ -10,16 +10,16 @@ on:
         required: false
         default: "UNH,GOOG,MCD,COHR,ASTH,POET,MIRM,HRL,NVO,IREN,FN,VSH"
       lookback:
-        description: "回顾 K 线数量（对齐降配回测默认 100）"
+        description: "回顾 K 线数量"
         required: false
         default: "100"
       sample_count:
-        description: "多路径采样数（取中位数与共识）"
+        description: "多路径采样数（建议 7~10）"
         required: false
-        default: "5"
+        default: "7"
 
 jobs:
-  trend_radar:
+  predict:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,7 +31,7 @@ jobs:
           git clone --depth 1 https://github.com/shiyu-coder/Kronos.git /tmp/Kronos
           pip install -q -r /tmp/Kronos/requirements.txt
           pip install -q yfinance pandas_market_calendars
-      - name: Run Kronos trend radar (1/3/7d, lookback=100, median) & send to Gmail
+      - name: Run Kronos report with backtest-calibrated confidence & send to Gmail
         env:
           PYTHONPATH: /tmp/Kronos
           INPUT_TICKERS: ${{ inputs.tickers }}
@@ -55,30 +55,85 @@ jobs:
           raw = os.getenv("SECRET_HOLDINGS") or os.getenv("INPUT_TICKERS") or "UNH,GOOG,MCD,COHR,ASTH,POET,MIRM,HRL,NVO,IREN,FN,VSH"
           tickers = [t.strip().upper() for t in raw.split(",") if t.strip()]
           lookback = max(30, int(os.getenv("LOOKBACK", "100")))
-          sample_count = max(3, int(os.getenv("SAMPLE_COUNT", "5")))
+          sample_count = max(3, int(os.getenv("SAMPLE_COUNT", "7")))
 
           horizons = [1, 3, 7]
           pred_len = max(horizons)
           high_noise_tickers = {"IREN", "POET"}
           nyse = mcal.get_calendar("NYSE")
 
+          # 基于上一轮 1/3/7d 滚动回测的先验: (hit_rate_0_to_1, beats_both)
+          BACKTEST_PRIOR = {
+              "UNH":  {1: (0.750, True),  3: (0.250, True),  7: (0.750, True)},
+              "MCD":  {1: (0.500, False), 3: (0.750, False), 7: (0.500, False)},
+              "ASTH": {1: (1.000, False), 3: (0.750, True),  7: (1.000, False)},
+              "NVO":  {1: (0.250, False), 3: (0.750, True),  7: (1.000, False)},
+              "HRL":  {1: (0.500, False), 3: (0.250, False), 7: (0.250, False)},
+              "GOOG": {1: (0.750, False), 3: (0.750, False), 7: (0.750, False)},
+              "COHR": {1: (0.750, True),  3: (0.500, False), 7: (0.500, True)},
+              "VSH":  {1: (1.000, True),  3: (0.000, False), 7: (0.750, True)},
+              "MIRM": {1: (0.500, False), 3: (0.500, True),  7: (0.750, False)},
+              "POET": {1: (0.750, False), 3: (0.250, False), 7: (0.750, False)},
+              "FN":   {1: (0.250, True),  3: (0.250, False), 7: (1.000, True)},
+              "IREN": {1: (0.333, False), 3: (0.250, False), 7: (0.500, False)},
+          }
+
           tokenizer = KronosTokenizer.from_pretrained("NeoQuasar/Kronos-Tokenizer-base")
           model = Kronos.from_pretrained("NeoQuasar/Kronos-small")
           predictor = KronosPredictor(model, tokenizer, device="cpu", max_context=512)
 
-          def collect_paths(preds, base_close: float):
+          def extract_horizon_paths(preds):
               frames = preds if isinstance(preds, (list, tuple)) else [preds]
-              out = {h: [] for h in horizons}
+              closes_by_h = {h: [] for h in horizons}
               for p in frames:
-                  closes = p["close"].to_numpy(dtype=float)
+                  arr = p["close"].to_numpy(dtype=float)
                   for h in horizons:
-                      idx = min(h - 1, len(closes) - 1)
-                      out[h].append(closes[idx] / base_close - 1.0)
-              return {h: np.array(v, dtype=float) for h, v in out.items()}
+                      idx = min(h - 1, len(arr) - 1)
+                      closes_by_h[h].append(arr[idx])
+              return {h: np.array(v, dtype=float) for h, v in closes_by_h.items()}
+
+          def calc_confidence(ticker: str, h: int, path_closes: np.ndarray, base_close: float, vol_20d: float):
+              med_close = float(np.median(path_closes))
+              pct = (med_close / base_close - 1.0) * 100.0
+              if med_close >= base_close:
+                  consensus = float(np.mean(path_closes > base_close))
+              else:
+                  consensus = float(np.mean(path_closes < base_close))
+
+              iqr_pct = float((np.percentile(path_closes, 75) - np.percentile(path_closes, 25)) / base_close)
+              expected_vol = max(vol_20d * np.sqrt(h), 1e-4)
+              dispersion_ratio = iqr_pct / expected_vol
+
+              # 当日路径分 (0-100)
+              cons_score = max(0.0, (consensus - 0.5) * 2.0) * 65.0
+              disp_score = max(0.0, 1.0 - min(dispersion_ratio / 2.5, 1.0)) * 35.0
+              live_score = cons_score + disp_score
+
+              # 历史回测先验分 (0-100)
+              hit_rate, beats_both = BACKTEST_PRIOR.get(ticker, {}).get(h, (0.50, False))
+              prior_score = max(0.0, min(100.0, (hit_rate - 0.30) / 0.70 * 80.0 + (20.0 if beats_both else 0.0)))
+
+              score = 0.55 * prior_score + 0.45 * live_score
+
+              # 样本量偏小与高噪标的封顶
+              if ticker in high_noise_tickers or vol_20d > 0.045:
+                  score = min(score, 45.0)
+              if h == 3 and hit_rate <= 0.25:
+                  score = min(score, 48.0)
+
+              if score >= 68.0 and hit_rate >= 0.65:
+                  level = "HIGH"
+              elif score >= 46.0:
+                  level = "MED"
+              else:
+                  level = "LOW"
+
+              return med_close, pct, level, int(round(score)), int(round(hit_rate * 100))
 
           today = dt.date.today().isoformat()
           lines = [
-              f"Kronos 美股趋势雷达 ({today}) | 回顾={lookback}d | 周期=1/3/7d | 中位数采样={sample_count}",
+              f"Kronos 美股持仓预测日报 ({today}) | 回顾={lookback}d | 采样={sample_count}",
+              "置信度融合历史回测先验(55%) + 当日多路径稳定度(45%)",
               "",
           ]
 
@@ -123,45 +178,30 @@ jobs:
               hist_rets = np.diff(closes_hist[-21:]) / closes_hist[-21:-1]
               vol_20d = max(float(np.std(hist_rets)), 1e-4)
 
-              path_rets = collect_paths(preds, base_close)
-              up_1d = float(np.mean(path_rets[1] > 0))
-              up_3d = float(np.mean(path_rets[3] > 0))
-              up_7d = float(np.mean(path_rets[7] > 0))
+              path_map = extract_horizon_paths(preds)
+              seg_texts = []
+              for h in horizons:
+                  med_close, pct, level, score, prior_hit = calc_confidence(
+                      ticker, h, path_map[h], base_close, vol_20d
+                  )
+                  seg_texts.append(f"{h}d ${med_close:.2f} ({pct:+.2f}%, {level} {score}/回测{prior_hit}%)")
 
-              med_1d = float(np.median(path_rets[1]))
-              med_3d = float(np.median(path_rets[3]))
-              med_7d = float(np.median(path_rets[7]))
-              snr_7d = med_7d / (vol_20d * np.sqrt(7))
-
-              if ticker in high_noise_tickers or vol_20d > 0.045:
-                  tag = "NOISE"
-              elif up_1d >= 0.6 and up_7d >= 0.6 and snr_7d >= 0.35:
-                  tag = "UP"
-              elif up_1d <= 0.4 and up_7d <= 0.4 and snr_7d <= -0.35:
-                  tag = "DOWN"
-              else:
-                  tag = "MIXED"
-
-              lines.append(
-                  f"- {ticker:<4} | {tag:<5} | 共识 1/3/7d {up_1d*100:3.0f}%/{up_3d*100:3.0f}%/{up_7d*100:3.0f}% "
-                  f"| 中位数 {med_1d*100:+.1f}%/{med_3d*100:+.1f}%/{med_7d*100:+.1f}% | SNR7d {snr_7d:+.2f}"
-              )
+              flag = " [NOISE]" if (ticker in high_noise_tickers or vol_20d > 0.045) else ""
+              lines.append(f"- {ticker}{flag} (${base_close:.2f}): " + " | ".join(seg_texts))
 
           lines.append("")
-          lines.append("说明：以多路径中位数与共识看趋势，不作精确买卖点位；NOISE 标的默认降权，财报日前后人工复核。")
+          lines.append("说明：回测样本量有限，置信度仅作内部排序与降权参考，不构成交易建议。")
           report = "\n".join(lines)
           print(report)
 
-          with open("kronos_trend_report.md", "w", encoding="utf-8") as f:
+          with open("kronos_report.md", "w", encoding="utf-8") as f:
               f.write(report)
 
           gmail_user = os.getenv("GMAIL_USER", "").strip()
           gmail_pass = "".join(os.getenv("GMAIL_APP_PASSWORD", "").split())
-          if not gmail_user or not gmail_pass:
-              print("跳过发信：未配置 GMAIL_USER 或 GMAIL_APP_PASSWORD")
-          else:
+          if gmail_user and gmail_pass:
               msg = MIMEText(report, "plain", "utf-8")
-              msg["Subject"] = f"Kronos 趋势雷达 1/3/7d ({today})"
+              msg["Subject"] = f"Kronos 美股持仓日报 1/3/7d+回测置信度 ({today})"
               msg["From"] = gmail_user
               msg["To"] = gmail_user
               try:
@@ -174,9 +214,9 @@ jobs:
                   print(f"Gmail 发送失败: {e}")
                   raise
           EOF
-      - name: Upload trend report artifact
+      - name: Upload report artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: kronos-trend-report
-          path: kronos_trend_report.md
+          name: kronos-us-report
+          path: kronos_report.md
