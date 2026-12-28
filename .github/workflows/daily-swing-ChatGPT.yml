@@ -1,0 +1,1365 @@
+name: Daily Swing Trading Dashboard V3.1 (PREP only)
+
+on:
+  schedule:
+    - cron: "0 22 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  swing-dashboard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+      GMAIL_USER: "arthurjxn@gmail.com"
+      EMAIL_TO: "arthurjxn@gmail.com"
+      ORDER_BUDGET_USD: "1000"
+      RISK_BUDGET_PCT_OF_ORDER: "0.02"
+      MIN_ADV_USD_EQUIV: "2000000"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install packages
+        run: |
+          python -m pip install --upgrade pip
+          pip install yfinance pandas numpy
+
+      - name: Run V3.1 PREP dashboard
+        run: |
+          python - <<'PY'
+          import datetime as dt
+          import html
+          import math
+          import os
+          import random
+          import smtplib
+          import time
+          from email.mime.multipart import MIMEMultipart
+          from email.mime.text import MIMEText
+          from zoneinfo import ZoneInfo
+
+          import numpy as np
+          import pandas as pd
+          import yfinance as yf
+
+          SGT = ZoneInfo("Asia/Singapore")
+          USER = os.getenv("GMAIL_USER", "arthurjxn@gmail.com")
+          RECIPIENT = os.getenv("EMAIL_TO", USER)
+          ORDER_BUDGET = float(os.getenv("ORDER_BUDGET_USD", "1000"))
+          RISK_BUDGET_PCT = float(os.getenv("RISK_BUDGET_PCT_OF_ORDER", "0.02"))
+          MIN_ADV = float(os.getenv("MIN_ADV_USD_EQUIV", "2000000"))
+
+          TICKERS = """
+          UNH,GOOG,MCD,COHR,ASTH,HRL,MIRM,NVO,POET,CVS,VSH,IREN,FN,AAPL,AEHR,
+          RKLB,MSTR,BAC,EVAX,OMDA,NOK,ONDS,CRDO,RMBS,CMPX,ACMR,GRCE,SOUN,XE,OKLO,
+          QQQ,VOO,VPU,RKLX,POEL,AGLT,STX,TER,TEVA,WDNA,ANT,BE,MRNA,MO,MU,SNOW,CRM,
+          META,AVGO,MSFT,LLY,TSLA,WMT,V,JPM,XOM,JNJ,CSCO,
+          02618.HK,09961.HK,02041.HK,06106.HK,02249.HK,09615.HK,00522.HK,
+          03223.HK,09988.HK,02667.HK,09976.HK,00981.HK,06915.HK,
+          301583.SZ,600704.SS,688249.SS,300223.SZ,301308.SZ,002049.SZ,688981.SS
+          """
+
+          SYMBOLS = list(dict.fromkeys(
+              s.strip().upper()
+              for s in TICKERS.replace("\n", ",").split(",")
+              if s.strip()
+          ))
+
+          ETF = {"QQQ", "VOO", "VPU"}
+          LEVERAGED_ETF = {"RKLX", "POEL"}
+
+          DEFENSIVE = {
+              "JNJ", "UNH", "CVS", "HRL", "MCD",
+              "WMT", "MO", "VPU", "XOM"
+          }
+
+          PROXY = {
+              "US": "SPY",
+              "HK": "2800.HK",
+              "CN": "510300.SS"
+          }
+
+          # Configure actual Hong Kong board lots before using quantities.
+          # Example only: {"00700.HK": 100}
+          # Verify each stock's current board lot with the exchange/broker.
+          HK_LOT_SIZE = {}
+
+          COLORS = {
+              "green": "#18864b",
+              "lightgreen": "#e6f4ea",
+              "orange": "#b26a00",
+              "lightorange": "#fef7e0",
+              "red": "#c5221f",
+              "lightred": "#fce8e6",
+              "gray": "#5f6368",
+              "lightgray": "#f1f3f4"
+          }
+
+          def market(s):
+              if s.endswith(".HK"):
+                  return "HK"
+              if s.endswith((".SS", ".SH", ".SZ")):
+                  return "CN"
+              return "US"
+
+          def currency(g):
+              return {
+                  "US": "$",
+                  "HK": "HK$",
+                  "CN": "¥"
+              }[g]
+
+          def fetch_retry(fn, attempts=3, base_sleep=1.2):
+              last = None
+
+              for n in range(attempts):
+                  try:
+                      return fn()
+                  except Exception as e:
+                      last = e
+
+                      if n < attempts - 1:
+                          time.sleep(
+                              base_sleep * (n + 1)
+                              + random.random() * 0.4
+                          )
+
+              raise last
+
+          def fx_rates():
+              rates = {
+                  "US": 1.0,
+                  "HK": 1 / 7.80,
+                  "CN": 1 / 7.20
+              }
+
+              notes = []
+
+              for g, ticker in (
+                  ("HK", "HKDUSD=X"),
+                  ("CN", "CNYUSD=X")
+              ):
+                  try:
+                      df = fetch_retry(
+                          lambda: yf.Ticker(ticker).history(
+                              period="10d"
+                          )
+                      )
+
+                      v = float(df["Close"].dropna().iloc[-1])
+
+                      if 0 < v < 1:
+                          rates[g] = v
+                      else:
+                          notes.append(
+                              f"{ticker}: unexpected value; "
+                              "approximate FX fallback used"
+                          )
+
+                  except Exception as e:
+                      notes.append(
+                          f"{ticker}: unavailable "
+                          f"({type(e).__name__}); "
+                          "approximate FX fallback used"
+                      )
+
+              return rates, notes
+
+          def wilder(s, n=14):
+              return s.ewm(
+                  alpha=1 / n,
+                  adjust=False,
+                  min_periods=n
+              ).mean()
+
+          def calc_rsi(c, n=14):
+              d = c.diff()
+
+              gain = wilder(d.clip(lower=0), n)
+              loss = wilder((-d).clip(lower=0), n)
+
+              rs = gain / loss.replace(0, np.nan)
+              out = 100 - 100 / (1 + rs)
+
+              out = out.mask(
+                  (loss == 0) & (gain > 0),
+                  100
+              )
+
+              out = out.mask(
+                  (gain == 0) & (loss > 0),
+                  0
+              )
+
+              return out.mask(
+                  (gain == 0) & (loss == 0),
+                  50
+              )
+
+          def calc_atr(h, l, c, n=14):
+              prev = c.shift(1)
+
+              tr = pd.concat(
+                  [
+                      h - l,
+                      (h - prev).abs(),
+                      (l - prev).abs()
+                  ],
+                  axis=1
+              ).max(axis=1)
+
+              return wilder(tr, n)
+
+          def calc_adx(h, l, c, n=14):
+              up = h.diff()
+              down = -l.diff()
+
+              plus = pd.Series(
+                  np.where(
+                      (up > down) & (up > 0),
+                      up,
+                      0.0
+                  ),
+                  index=c.index
+              )
+
+              minus = pd.Series(
+                  np.where(
+                      (down > up) & (down > 0),
+                      down,
+                      0.0
+                  ),
+                  index=c.index
+              )
+
+              atr = calc_atr(h, l, c, n)
+
+              pdi = (
+                  100 * wilder(plus, n)
+                  / atr.replace(0, np.nan)
+              )
+
+              mdi = (
+                  100 * wilder(minus, n)
+                  / atr.replace(0, np.nan)
+              )
+
+              dx = (
+                  100 * (pdi - mdi).abs()
+                  / (pdi + mdi).replace(0, np.nan)
+              )
+
+              return wilder(dx, n), pdi, mdi
+
+          def get_regimes():
+              result = {}
+              notes = []
+              proxy_errors = []
+
+              for g, proxy in PROXY.items():
+                  try:
+                      df = fetch_retry(
+                          lambda: yf.Ticker(proxy).history(
+                              period="6mo",
+                              interval="1d"
+                          )
+                      )
+
+                      c = df["Close"].dropna()
+
+                      if len(c) < 55:
+                          raise ValueError(
+                              "insufficient proxy history"
+                          )
+
+                      ma50 = c.rolling(50).mean()
+
+                      up = (
+                          c.iloc[-1] > ma50.iloc[-1]
+                          and ma50.iloc[-1] > ma50.iloc[-6]
+                      )
+
+                      down = (
+                          c.iloc[-1] < ma50.iloc[-1]
+                          and ma50.iloc[-1] < ma50.iloc[-6]
+                      )
+
+                      result[g] = {
+                          "label": (
+                              "UPTREND" if up
+                              else "RISK_OFF" if down
+                              else "MIXED"
+                          ),
+                          "risk_off": down,
+                          "mult": (
+                              1.0 if up
+                              else 0.7 if not down
+                              else 0.4
+                          )
+                      }
+
+                  except Exception as e:
+                      result[g] = {
+                          "label": "UNKNOWN",
+                          "risk_off": False,
+                          "mult": 0.5
+                      }
+
+                      msg = (
+                          f"{g} proxy {proxy} failed: "
+                          f"{type(e).__name__}; "
+                          "market state UNKNOWN and "
+                          "sizing reduced"
+                      )
+
+                      notes.append(msg)
+
+                      proxy_errors.append({
+                          "market": g,
+                          "ticker": proxy,
+                          "type": type(e).__name__,
+                          "msg": str(e)[:160]
+                      })
+
+              try:
+                  v = fetch_retry(
+                      lambda: yf.Ticker("^VIX").history(
+                          period="6mo",
+                          interval="1d"
+                      )
+                  )["Close"].dropna()
+
+                  if len(v) >= 20:
+                      now = float(v.iloc[-1])
+                      ma60 = float(v.tail(60).mean())
+
+                      result["US"]["vix"] = now
+
+                      if now >= 30 or now > ma60 * 1.25:
+                          result["US"].update(
+                              label="PANIC",
+                              mult=0.0
+                          )
+
+                          notes.append(
+                              f"US VIX PANIC regime: {now:.1f}"
+                          )
+
+                      elif now >= 25:
+                          result["US"]["mult"] = min(
+                              result["US"]["mult"],
+                              0.35
+                          )
+
+                          result["US"]["label"] = "HIGH VOL"
+
+              except Exception as e:
+                  notes.append(
+                      f"VIX unavailable: {type(e).__name__}"
+                  )
+
+              return result, notes, proxy_errors
+
+          def get_daily(s):
+              df = fetch_retry(
+                  lambda: yf.Ticker(s).history(
+                      period="18mo",
+                      interval="1d",
+                      auto_adjust=True
+                  )
+              )
+
+              if df is None or df.empty or len(df) < 210:
+                  raise ValueError(
+                      "empty/insufficient daily OHLCV"
+                  )
+
+              df = df[
+                  ~df.index.duplicated(keep="last")
+              ].sort_index()
+
+              last = pd.Timestamp(df.index[-1])
+
+              naive = (
+                  last.tz_convert(None)
+                  if last.tzinfo
+                  else last
+              )
+
+              age = (
+                  dt.datetime.now(dt.timezone.utc)
+                  .replace(tzinfo=None)
+                  - naive.to_pydatetime()
+              ).days
+
+              if age > 7:
+                  raise ValueError(
+                      f"stale daily data ({age} days; "
+                      f"{naive.date()})"
+                  )
+
+              return df, str(naive.date())
+
+          def indicators(df):
+              c = df["Close"].astype(float)
+              h = df["High"].astype(float)
+              l = df["Low"].astype(float)
+              o = df["Open"].astype(float)
+              v = df["Volume"].astype(float)
+
+              ma20 = c.rolling(20).mean()
+              ma50 = c.rolling(50).mean()
+              ma200 = c.rolling(200).mean()
+
+              rsi = calc_rsi(c)
+              atr = calc_atr(h, l, c)
+              adx, pdi, mdi = calc_adx(h, l, c)
+
+              e12 = c.ewm(
+                  span=12,
+                  adjust=False
+              ).mean()
+
+              e26 = c.ewm(
+                  span=26,
+                  adjust=False
+              ).mean()
+
+              macd = e12 - e26
+
+              hist = (
+                  macd
+                  - macd.ewm(
+                      span=9,
+                      adjust=False
+                  ).mean()
+              )
+
+              rvol = (
+                  v
+                  / v.rolling(20).mean().shift(1).replace(
+                      0,
+                      np.nan
+                  )
+              )
+
+              i = -1
+
+              z = {
+                  "close": float(c.iloc[i]),
+                  "prev": float(c.iloc[-2]),
+                  "open": float(o.iloc[i]),
+                  "ma20": float(ma20.iloc[i]),
+                  "ma50": float(ma50.iloc[i]),
+                  "ma200": float(ma200.iloc[i]),
+                  "ma50_up": bool(
+                      ma50.iloc[-1] > ma50.iloc[-6]
+                  ),
+                  "rsi": float(rsi.iloc[i]),
+                  "rsi_prev": float(rsi.iloc[-2]),
+                  "atr": float(atr.iloc[i]),
+                  "adx": float(adx.iloc[i]),
+                  "pdi": float(pdi.iloc[i]),
+                  "mdi": float(mdi.iloc[i]),
+                  "rvol": float(rvol.iloc[i]),
+                  "hist": float(hist.iloc[i]),
+                  "hist_prev": float(hist.iloc[-2]),
+                  "high20": float(h.iloc[-21:-1].max()),
+                  "bull": bool(
+                      c.iloc[-1] > o.iloc[-1]
+                      and c.iloc[-1] >= c.iloc[-2]
+                  ),
+                  "below50_2": bool(
+                      (c.iloc[-2:] < ma50.iloc[-2:]).all()
+                  ),
+                  "ma50dist": float(
+                      (c.iloc[-1] / ma50.iloc[-1] - 1) * 100
+                  ),
+                  "atrpct": float(
+                      atr.iloc[-1] / c.iloc[-1] * 100
+                  ),
+                  "change": float(
+                      (c.iloc[-1] / c.iloc[-2] - 1) * 100
+                  ),
+                  "date": str(
+                      pd.Timestamp(df.index[-1]).date()
+                  ),
+                  "highwater20": float(c.tail(20).max())
+              }
+
+              for k, val in z.items():
+                  if (
+                      isinstance(val, float)
+                      and not math.isfinite(val)
+                  ):
+                      raise ValueError(
+                          f"non-finite indicator: {k}"
+                      )
+
+              return z
+
+          def earnings_notice(s):
+              try:
+                  cal = yf.Ticker(s).calendar
+                  vals = []
+
+                  if isinstance(cal, pd.DataFrame):
+                      for idx, row in cal.iterrows():
+                          if "earnings" in str(idx).lower():
+                              vals.extend(list(row.values))
+
+                      if "Earnings Date" in cal.index:
+                          vals.extend(
+                              list(cal.loc["Earnings Date"].values)
+                          )
+
+                  elif isinstance(cal, dict):
+                      for k, v in cal.items():
+                          if "earnings" in str(k).lower():
+                              vals.extend(
+                                  v if isinstance(
+                                      v,
+                                      (list, tuple, pd.Series)
+                                  ) else [v]
+                              )
+
+                  today = dt.datetime.now(SGT).date()
+                  dates = []
+
+                  for v in vals:
+                      x = pd.to_datetime(v, errors="coerce")
+
+                      if pd.notna(x):
+                          dates.append(x.date())
+
+                  future = sorted(
+                      x for x in dates if x >= today
+                  )
+
+                  if future:
+                      days = (future[0] - today).days
+                      return f"Earnings in {days} day(s)", days
+
+                  return "Earnings date not returned", None
+
+              except Exception as e:
+                  return (
+                      f"Earnings lookup unavailable "
+                      f"({type(e).__name__})",
+                      None
+                  )
+
+          def size_qty(s, price, atr, g, fx, regime_mult):
+              risk_cash_usd = (
+                  ORDER_BUDGET
+                  * RISK_BUDGET_PCT
+                  * regime_mult
+              )
+
+              risk_cash_local = risk_cash_usd / fx
+
+              risk_qty = int(
+                  risk_cash_local // max(2 * atr, 0.01)
+              )
+
+              local_budget = (
+                  ORDER_BUDGET * regime_mult / fx
+              )
+
+              if s in LEVERAGED_ETF:
+                  risk_qty = int(risk_qty * 0.5)
+                  local_budget *= 0.5
+
+              if g == "CN":
+                  budget_qty = (
+                      int(local_budget // price // 100)
+                      * 100
+                  )
+
+              elif g == "HK":
+                  lot = HK_LOT_SIZE.get(s)
+
+                  if not lot:
+                      return 0, "HK lot size not configured"
+
+                  budget_qty = (
+                      int(local_budget // (price * lot))
+                      * lot
+                  )
+
+              else:
+                  budget_qty = int(local_budget // price)
+
+              return (
+                  max(0, min(risk_qty, budget_qty)),
+                  "risk + budget capped"
+              )
+
+          def signal_for(s, z, regime, fx):
+              g = market(s)
+              reg = regime[g]
+
+              p = z["close"]
+              a = z["atr"]
+
+              di_up = z["pdi"] > z["mdi"]
+              defensive = s in DEFENSIVE
+              lev = s in LEVERAGED_ETF
+
+              panic = (
+                  g == "US"
+                  and reg["label"] == "PANIC"
+              )
+
+              risk_off = reg["label"] == "RISK_OFF"
+
+              if panic and not defensive:
+                  mult = 0.0
+              elif panic and defensive:
+                  mult = 0.25
+              elif risk_off:
+                  mult = 0.50 if defensive else 0.25
+              else:
+                  mult = reg["mult"]
+
+              qty, qty_note = (
+                  size_qty(
+                      s,
+                      p,
+                      a,
+                      g,
+                      fx[g],
+                      mult
+                  )
+                  if mult > 0
+                  else (0, "market risk gate")
+              )
+
+              if lev:
+                  qty_note += "; LEVERAGED ETF (half-size cap)"
+
+              alerts = []
+
+              if (
+                  z["rsi"] >= 78
+                  or (
+                      z["rsi"] >= 72
+                      and z["ma50dist"] > 15
+                  )
+              ):
+                  alerts.append((
+                      "TAKE PROFIT WATCH",
+                      "RSI/MA50乖离偏高；若持有，检查分批止盈"
+                  ))
+
+              if (
+                  z["below50_2"]
+                  and p < z["ma200"]
+                  and z["hist"] < z["hist_prev"]
+              ):
+                  alerts.append((
+                      "BREAKDOWN WATCH",
+                      "连续低于MA50且低于MA200；若持有，检查减仓风险"
+                  ))
+
+              if (
+                  z["close"] < z["ma20"]
+                  and z["hist"] < z["hist_prev"]
+                  and z["rsi"] < 45
+              ):
+                  alerts.append((
+                      "TRIM WATCH",
+                      "短线动能转弱；若持有，检查仓位"
+                  ))
+
+              if (
+                  z["rsi"] > 70
+                  and z["adx"] > 35
+                  and di_up
+              ):
+                  alerts.append((
+                      "TRAILING STOP WATCH",
+                      "强趋势但短期偏热；若持有，考虑收紧追踪止损"
+                  ))
+
+              if (
+                  g == "US"
+                  and s not in ETF | LEVERAGED_ETF
+              ):
+                  earn_text, earn_days = earnings_notice(s)
+              else:
+                  earn_text, earn_days = "N/A", None
+
+              if (
+                  earn_days is not None
+                  and earn_days <= 5
+              ):
+                  alerts.append((
+                      "EARNINGS RISK",
+                      earn_text + "；财报前避免盲目新开仓"
+                  ))
+
+              buy = None
+
+              trend_ok = (
+                  z["ma50_up"]
+                  and p >= z["ma200"]
+              )
+
+              near50 = -3 <= z["ma50dist"] <= 3
+
+              if (
+                  earn_days is not None
+                  and 0 <= earn_days <= 2
+              ):
+                  buy = None
+
+              elif qty > 0 and not panic and not risk_off:
+
+                  if (
+                      near50
+                      and trend_ok
+                      and di_up
+                      and 35 <= z["rsi"] <= 55
+                      and z["rsi"] > z["rsi_prev"]
+                      and z["bull"]
+                  ):
+                      buy = (
+                          "PULLBACK BUY",
+                          "趋势向上，MA50附近回调并转强",
+                          (
+                              f"{currency(g)}"
+                              f"{max(z['ma50'] * 0.99, p - 0.35 * a):.2f}"
+                              f"–{currency(g)}"
+                              f"{min(p * 1.002, z['ma50'] * 1.02):.2f}"
+                          ),
+                          f"最多 {qty} 股（{qty_note}）",
+                          (
+                              f"止损参考 {currency(g)}{p - 2*a:.2f}；"
+                              f"目标 {currency(g)}{p + 2.5*a:.2f}"
+                          )
+                      )
+
+                  elif (
+                      p > z["ma50"]
+                      and p > z["high20"]
+                      and z["rvol"] >= 1.2
+                      and 20 <= z["adx"] <= 40
+                      and z["rsi"] <= 70
+                      and di_up
+                  ):
+                      buy = (
+                          "BREAKOUT WATCH",
+                          "放量突破20日高点；等待回踩确认，不追高",
+                          (
+                              f"回踩观察 {currency(g)}"
+                              f"{z['high20'] * 0.99:.2f}–"
+                              f"{currency(g)}"
+                              f"{z['high20'] * 1.01:.2f}"
+                          ),
+                          f"确认后最多 {qty} 股（{qty_note}）",
+                          "跌回突破位下方并转弱则取消"
+                      )
+
+                  elif (
+                      z["rsi"] < 28
+                      and z["hist"] > z["hist_prev"]
+                      and z["bull"]
+                      and trend_ok
+                      and di_up
+                  ):
+                      buy = (
+                          "OVERSOLD REVERSAL WATCH",
+                          "超卖初步转强；等待后续交易日确认",
+                          (
+                              f"观察 {currency(g)}"
+                              f"{p - 0.3*a:.2f}–"
+                              f"{currency(g)}{p:.2f}"
+                          ),
+                          (
+                              f"确认后最多 {int(qty * 0.3)} 股"
+                              f"（{qty_note}）"
+                          ),
+                          f"止损参考 {currency(g)}{p - 1.5*a:.2f}"
+                      )
+
+              elif (
+                  panic
+                  and defensive
+                  and earn_days is None
+                  and trend_ok
+                  and di_up
+                  and z["bull"]
+                  and 35 <= z["rsi"] <= 60
+              ):
+                  buy = (
+                      "DEFENSIVE WATCH ONLY",
+                      "VIX恐慌环境下的防御股观察信号；不构成新开仓建议",
+                      (
+                          f"观察 {currency(g)}"
+                          f"{p - 0.3*a:.2f}–"
+                          f"{currency(g)}{p:.2f}"
+                      ),
+                      "不提供下单数量（仅观察）",
+                      f"风险参考 {currency(g)}{p - 1.5*a:.2f}"
+                  )
+
+              return (
+                  buy,
+                  alerts,
+                  earn_text,
+                  reg["label"],
+                  mult
+              )
+
+          def cell(text, bg=None, color="#202124"):
+              style = (
+                  "padding:6px;"
+                  "border-bottom:1px solid #eee;"
+                  f"color:{color};"
+              )
+
+              if bg:
+                  style += f"background:{bg};"
+
+              return (
+                  f"<td style='{style}'>"
+                  f"{html.escape(str(text))}"
+                  "</td>"
+              )
+
+          def main():
+              started = dt.datetime.now(SGT)
+
+              fx, fx_notes = fx_rates()
+
+              regimes, regime_notes, proxy_errors = get_regimes()
+
+              buys = []
+              alerts = []
+              secondary_alerts = []
+              errors = []
+
+              market_counts = {
+                  "US": 0,
+                  "HK": 0,
+                  "CN": 0
+              }
+
+              for i, s in enumerate(SYMBOLS):
+                  try:
+                      g = market(s)
+                      market_counts[g] += 1
+
+                      df, date = get_daily(s)
+                      z = indicators(df)
+
+                      adv = (
+                          float(
+                              (
+                                  df["Close"]
+                                  * df["Volume"]
+                              ).rolling(20).mean().iloc[-1]
+                          )
+                          * fx[g]
+                      )
+
+                      if (
+                          not math.isfinite(adv)
+                          or adv < MIN_ADV
+                      ):
+                          continue
+
+                      (
+                          buy,
+                          watch,
+                          earn,
+                          regime_label,
+                          mult
+                      ) = signal_for(
+                          s,
+                          z,
+                          regimes,
+                          fx
+                      )
+
+                      if buy:
+                          buys.append({
+                              "ticker": s,
+                              "market": g,
+                              "signal": buy[0],
+                              "why": buy[1],
+                              "price": buy[2],
+                              "qty": buy[3],
+                              "risk": buy[4],
+                              "last": (
+                                  f"{currency(g)}"
+                                  f"{z['close']:.2f} "
+                                  f"({z['change']:+.1f}%)"
+                              ),
+                              "rsi": z["rsi"],
+                              "adx": z["adx"],
+                              "rvol": z["rvol"],
+                              "atr": z["atrpct"],
+                              "date": date,
+                              "regime": regime_label
+                          })
+
+                      for typ, why in watch:
+                          item = {
+                              "ticker": s,
+                              "market": g,
+                              "type": typ,
+                              "why": why,
+                              "last": (
+                                  f"{currency(g)}"
+                                  f"{z['close']:.2f}"
+                              ),
+                              "rsi": z["rsi"],
+                              "date": date,
+                              "earnings": earn
+                          }
+
+                          if typ in {
+                              "TAKE PROFIT WATCH",
+                              "BREAKDOWN WATCH",
+                              "EARNINGS RISK"
+                          }:
+                              alerts.append(item)
+                          else:
+                              secondary_alerts.append(item)
+
+                  except Exception as e:
+                      errors.append({
+                          "ticker": s,
+                          "type": type(e).__name__,
+                          "msg": str(e)[:120]
+                      })
+
+                  time.sleep(0.15)
+
+              buys.sort(
+                  key=lambda x: (
+                      x["signal"] != "PULLBACK BUY",
+                      x["ticker"]
+                  )
+              )
+
+              priority = {
+                  "BREAKDOWN WATCH": 0,
+                  "EARNINGS RISK": 1,
+                  "TAKE PROFIT WATCH": 2
+              }
+
+              alerts.sort(
+                  key=lambda x: (
+                      priority.get(x["type"], 9),
+                      x["ticker"]
+                  )
+              )
+
+              alerts_total = len(alerts)
+              alerts = alerts[:30]
+
+              def metric_color(value, metric):
+                  if metric == "RSI":
+                      if value >= 70 or value < 30:
+                          return COLORS["lightred"]
+
+                      if 40 <= value <= 60:
+                          return COLORS["lightgreen"]
+
+                      return COLORS["lightorange"]
+
+                  if metric == "ADX":
+                      if value >= 25:
+                          return COLORS["lightgreen"]
+
+                      if value >= 18:
+                          return COLORS["lightorange"]
+
+                      return COLORS["lightgray"]
+
+                  return COLORS["lightgray"]
+
+              def compact_table(items, kind):
+                  if not items:
+                      return "<p>暂无触发项目。</p>"
+
+                  out = [
+                      "<table style='width:100%;"
+                      "border-collapse:collapse;"
+                      "font-size:12px'>"
+                  ]
+
+                  for r in items:
+                      if kind == "buy":
+                          bg = (
+                              COLORS["lightgreen"]
+                              if r["signal"] == "PULLBACK BUY"
+                              else COLORS["lightorange"]
+                          )
+
+                          out.append(
+                              "<tr>"
+                              + cell(r["ticker"], bg)
+                              + "</tr>"
+                          )
+
+                          out.append(
+                              "<tr>"
+                              + cell(r["signal"], bg)
+                              + cell(r["last"], bg)
+                              + "</tr>"
+                          )
+
+                          out.append(
+                              "<tr>"
+                              + cell(r["why"])
+                              + "</tr>"
+                          )
+
+                          out.append(
+                              "<tr>"
+                              + cell(
+                                  "价格: "
+                                  + r["price"]
+                                  + " | 数量: "
+                                  + r["qty"]
+                              )
+                              + "</tr>"
+                          )
+
+                          out.append(
+                              "<tr>"
+                              + cell("风险: " + r["risk"])
+                              + "</tr>"
+                          )
+
+                          out.append(
+                              "<tr>"
+                              + cell(
+                                  f"RSI {r['rsi']:.1f}",
+                                  metric_color(
+                                      r["rsi"],
+                                      "RSI"
+                                  )
+                              )
+                              + cell(
+                                  f"ADX {r['adx']:.1f}",
+                                  metric_color(
+                                      r["adx"],
+                                      "ADX"
+                                  )
+                              )
+                              + cell(
+                                  f"RVOL {r['rvol']:.2f}x"
+                                  f" | ATR {r['atr']:.2f}%"
+                                  f" | {r['date']}"
+                              )
+                              + "</tr>"
+                          )
+
+                      else:
+                          bg = (
+                              COLORS["lightred"]
+                              if "BREAKDOWN" in r["type"]
+                              else COLORS["lightorange"]
+                          )
+
+                          out.append(
+                              "<tr>"
+                              + cell(r["ticker"], bg)
+                              + cell(r["type"], bg)
+                              + "</tr>"
+                          )
+
+                          out.append(
+                              "<tr>"
+                              + cell(r["why"])
+                              + cell(r["last"])
+                              + "</tr>"
+                          )
+
+                          if r["earnings"] != "N/A":
+                              out.append(
+                                  "<tr>"
+                                  + cell(r["earnings"])
+                                  + "</tr>"
+                              )
+
+                  out.append("</table>")
+
+                  return "".join(out)
+
+              error_counts = {}
+
+              for e in errors:
+                  error_counts[e["type"]] = (
+                      error_counts.get(e["type"], 0) + 1
+                  )
+
+              error_summary = (
+                  ", ".join(
+                      f"{k}: {v}"
+                      for k, v in sorted(error_counts.items())
+                  )
+                  or "None"
+              )
+
+              proxy_html = (
+                  "<ul>"
+                  + "".join(
+                      (
+                          f"<li style='color:#c5221f'>"
+                          f"<b>{html.escape(x['market'])} "
+                          f"PROXY {html.escape(x['ticker'])} FAILED</b>: "
+                          f"{html.escape(x['type'])} — "
+                          f"{html.escape(x['msg'])}</li>"
+                      )
+                      for x in proxy_errors
+                  )
+                  + "</ul>"
+              ) if proxy_errors else (
+                  "<p>All market proxies returned sufficient data.</p>"
+              )
+
+              regime_html = "".join(
+                  (
+                      f"<li><b>{g}</b>: {v['label']} "
+                      f"(size factor {v['mult']:.2f})</li>"
+                  )
+                  for g, v in regimes.items()
+              )
+
+              notes = fx_notes + regime_notes
+
+              note_html = (
+                  "<ul>"
+                  + "".join(
+                      f"<li>{html.escape(x)}</li>"
+                      for x in notes
+                  )
+                  + "</ul>"
+              ) if notes else "<p>None</p>"
+
+              err_html = (
+                  "<ul>"
+                  + "".join(
+                      (
+                          f"<li>{html.escape(e['ticker'])}: "
+                          f"{html.escape(e['type'])} — "
+                          f"{html.escape(e['msg'])}</li>"
+                      )
+                      for e in errors[:25]
+                  )
+                  + "</ul>"
+              ) if errors else "<p>None</p>"
+
+              body = f"""
+              <html>
+              <body style="font-family:Arial,sans-serif;
+              color:#202124;font-size:13px;max-width:760px">
+
+              <h2>Daily Swing Dashboard V3.1</h2>
+
+              <p>
+              <b>盘前准备（最近完整日线）</b>
+              · {started:%Y-%m-%d %H:%M SGT}
+              </p>
+
+              <table style="width:100%;background:#f8f9fa;padding:8px">
+
+              <tr>
+              <td>扫描标的</td>
+              <td><b>{len(SYMBOLS)}</b></td>
+              <td>买入/突破观察</td>
+              <td><b>{len(buys)}</b></td>
+              </tr>
+
+              <tr>
+              <td>主表风险预警</td>
+              <td><b>{len(alerts)} / {alerts_total}</b></td>
+              <td>数据错误</td>
+              <td><b>{len(errors)}</b></td>
+              </tr>
+
+              <tr>
+              <td>次要提示（TRIM / TRAILING）</td>
+              <td><b>{len(secondary_alerts)}</b></td>
+              <td>代理失败</td>
+              <td>
+              <b style="color:#c5221f">
+              {len(proxy_errors)}
+              </b>
+              </td>
+              </tr>
+
+              </table>
+
+              <h3>市场状态</h3>
+              <ul>{regime_html}</ul>
+
+              <p style="font-size:11px;color:#5f6368;
+              background:#f8f9fa;padding:7px">
+
+              指标速查：
+              RSI 30以下偏超卖 / 70以上偏热；
+              ADX 25以上趋势较强；
+              RVOL 1.2x以上代表相对放量；
+              ATR%越高代表波动越大。
+
+              RSI/ADX底色仅作阈值提示，不是买卖指令。
+
+              </p>
+
+              <h3 style="color:#18864b">
+              BUY / ENTRY WATCH
+              </h3>
+
+              {compact_table(buys, "buy")}
+
+              <h3 style="color:#b26a00">
+              SELL / RISK WATCH
+              </h3>
+
+              {compact_table(alerts, "alert")}
+
+              <h3>数据质量</h3>
+
+              <h4 style="color:#c5221f">
+              市场代理异常（优先检查）
+              </h4>
+
+              {proxy_html}
+
+              <p>
+              错误分类：{html.escape(error_summary)}
+              </p>
+
+              <p>
+              市场扫描分布：{market_counts}
+              </p>
+
+              <p>
+              行情/FX/代理提示：{note_html}
+              </p>
+
+              <details>
+              <summary>单票错误明细（最多25项）</summary>
+              {err_html}
+              </details>
+
+              <hr>
+
+              <p style="font-size:11px;color:#666">
+
+              本邮件为研究与风险预警，不会自动下单。
+              仅使用最近完整日线收盘数据；
+              不提供盘中/5分钟信号。
+
+              主表仅列 TAKE PROFIT、BREAKDOWN、EARNINGS 风险；
+              TRIM / TRAILING 属次要提示，仅计数，不展开，
+              以控制邮件长度。
+
+              技术SELL/RISK WATCH只表示“若持有请检查”，
+              不代表系统知道你的真实持仓。
+
+              VIX恐慌时普通风险资产停止新买入；
+              防御股最多显示“仅观察”信号，不提供下单数量。
+
+              杠杆ETF（RKLX、POEL）会额外减半仓位，
+              并在数量说明中明确标注。
+
+              风险预算口径：
+              订单预算US$1,000 × 2% × 市场系数
+              = 初始风险现金（基准US$20）；
+              再按约2×ATR止损距离反推股数，
+              并受订单预算限制。
+
+              高ATR股票可能得到0股，这是保守过滤。
+              若要评估将风险比例提高至5%，
+              应先回测/模拟观察，不建议直接因信号少而上调。
+
+              港股因未配置每只股票真实每手股数，
+              暂不提供港股数量建议。
+
+              所有价格、财报日期、FX及信号
+              必须在下单前复核。
+
+              </p>
+
+              </body>
+              </html>
+              """
+
+              subject = (
+                  f"[Swing V3.1 PREP: {len(buys)} buy-watch "
+                  f"/ {alerts_total} risk] "
+                  f"{started:%Y-%m-%d}"
+              )
+
+              password = "".join(
+                  os.getenv(
+                      "GMAIL_APP_PASSWORD",
+                      ""
+                  ).split()
+              )
+
+              if not password:
+                  raise RuntimeError(
+                      "Missing GMAIL_APP_PASSWORD GitHub Secret."
+                  )
+
+              msg = MIMEMultipart("alternative")
+              msg["Subject"] = subject
+              msg["From"] = USER
+              msg["To"] = RECIPIENT
+
+              msg.attach(
+                  MIMEText(
+                      body,
+                      "html",
+                      "utf-8"
+                  )
+              )
+
+              with smtplib.SMTP_SSL(
+                  "smtp.gmail.com",
+                  465,
+                  timeout=30
+              ) as server:
+
+                  server.login(USER, password)
+
+                  server.sendmail(
+                      USER,
+                      [
+                          x.strip()
+                          for x in RECIPIENT.split(",")
+                          if x.strip()
+                      ],
+                      msg.as_string()
+                  )
+
+              print(
+                  f"Sent {subject}; "
+                  f"scanned={len(SYMBOLS)}, "
+                  f"buys={len(buys)}, "
+                  f"alerts={alerts_total}, "
+                  f"secondary={len(secondary_alerts)}, "
+                  f"proxy_errors={len(proxy_errors)}, "
+                  f"errors={len(errors)}"
+              )
+
+          if __name__ == "__main__":
+              main()
+          PY
