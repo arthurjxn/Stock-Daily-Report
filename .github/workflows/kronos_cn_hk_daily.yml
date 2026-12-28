@@ -36,8 +36,8 @@ jobs:
           PYTHONPATH: /tmp/Kronos
           INPUT_TICKERS: ${{ inputs.tickers }}
           SECRET_HOLDINGS: ${{ secrets.CN_HK_HOLDINGS }}
-          LOOKBACK: ${{ inputs.lookback }}
-          SAMPLE_COUNT: ${{ inputs.sample_count }}
+          LOOKBACK: ${{ inputs.lookback || '100' }}
+          SAMPLE_COUNT: ${{ inputs.sample_count || '7' }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
         run: |
@@ -52,20 +52,29 @@ jobs:
           import pandas_market_calendars as mcal
           from model import Kronos, KronosTokenizer, KronosPredictor
 
+          def env_int(name: str, default: int) -> int:
+              raw_val = (os.getenv(name) or "").strip()
+              if not raw_val:
+                  return default
+              try:
+                  return int(float(raw_val))
+              except ValueError:
+                  return default
+
           raw = (
               os.getenv("SECRET_HOLDINGS")
               or os.getenv("INPUT_TICKERS")
               or "0981.HK,9988.HK,9961.HK,0522.HK,301583.SZ,002049.SZ,2618.HK"
           )
           tickers = [t.strip().upper() for t in raw.split(",") if t.strip()]
-          lookback = max(30, int(os.getenv("LOOKBACK", "100")))
-          sample_count = max(3, int(os.getenv("SAMPLE_COUNT", "7")))
+          lookback = max(30, env_int("LOOKBACK", 100))
+          sample_count = max(3, env_int("SAMPLE_COUNT", 7))
 
           horizons = [1, 3, 7]
           pred_len = max(horizons)
           high_noise_tickers = {"301583.SZ"}
 
-          # 基于最新港股/A股 1/3/7d 滚动回测先验: (hit_rate_0_to_1, beats_both)
+          # 基于港股/A股 1/3/7d 滚动回测先验: (hit_rate_0_to_1, beats_both)
           BACKTEST_PRIOR = {
               "002049.SZ": {1: (0.750, True),  3: (0.750, True),  7: (0.500, False)},
               "0522.HK":   {1: (0.750, False), 3: (0.750, True),  7: (0.500, False)},
@@ -143,7 +152,6 @@ jobs:
               is_noise = (ticker in high_noise_tickers) or (vol_20d > 0.045)
               if is_noise:
                   score = min(score, 45.0)
-              # 港股/A股 7 日回测双杀比例为 0%，适度封顶避免虚高
               if h == 7:
                   score = min(score, 58.0)
 
@@ -215,39 +223,4 @@ jobs:
                   idx = min(h - 1, len(y_ts) - 1)
                   trade_date = pd.Timestamp(y_ts.iloc[idx]).strftime("%b %d").replace(" 0", " ")
                   med_close, pct, level, score, prior_label, _ = calc_confidence(
-                      ticker, h, path_map[h], base_close, vol_20d
-                  )
-                  lines.append(f"  · {trade_date}  {ccy}{med_close:.2f} ({pct:+.2f}%)  [{level} {score} | {prior_label}]")
-
-              lines.append("")
-
-          lines.append("说明：日期为交易日历推算；7日回测双杀比例偏低已适度封顶，不构成交易建议。")
-          report = "\n".join(lines)
-          print(report)
-
-          with open("kronos_cn_hk_report.md", "w", encoding="utf-8") as f:
-              f.write(report)
-
-          gmail_user = os.getenv("GMAIL_USER", "").strip()
-          gmail_pass = "".join(os.getenv("GMAIL_APP_PASSWORD", "").split())
-          if gmail_user and gmail_pass:
-              msg = MIMEText(report, "plain", "utf-8")
-              msg["Subject"] = f"Kronos 港股/A股日报 ({today})"
-              msg["From"] = gmail_user
-              msg["To"] = gmail_user
-              try:
-                  with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
-                      server.ehlo()
-                      server.login(gmail_user, gmail_pass)
-                      server.sendmail(gmail_user, [gmail_user], msg.as_string())
-                  print(f"Email sent successfully to {gmail_user}")
-              except Exception as e:
-                  print(f"Gmail 发送失败: {e}")
-                  raise
-          EOF
-      - name: Upload CN/HK report artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: kronos-cn-hk-report
-          path: kronos_cn_hk_report.md
+                      ticker, h
