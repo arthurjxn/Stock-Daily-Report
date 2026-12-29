@@ -20,7 +20,7 @@ permissions:
 jobs:
   backtest:
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 240
 
     steps:
       - uses: actions/checkout@v4
@@ -124,7 +124,7 @@ jobs:
           DEFENSIVE = {"JNJ", "UNH", "CVS", "HRL", "MCD", "WMT", "MO", "VPU", "XOM"}
 
           # ============================================================
-          # 2. UNIVERSE FETCHERS (CUSTOM + S&P 500 + DOW 30 + NASDAQ-100)
+          # 2. UNIVERSE FETCHERS (STRICTLY CUSTOM + S&P 500 + DOW 30 + NDX-100)
           # ============================================================
 
           def normalize_symbol(sym):
@@ -153,7 +153,7 @@ jobs:
                   )
                   resp.raise_for_status()
                   syms = _extract_tickers_from_tables(pd.read_html(StringIO(resp.text)), ["symbol"])
-                  if len(syms) >= 450:
+                  if 450 <= len(syms) <= 550:
                       print(f"Loaded {len(syms)} S&P 500 tickers from Wikipedia.", flush=True)
                       return syms
               except Exception as exc:
@@ -170,7 +170,7 @@ jobs:
                       col = "Symbol" if "Symbol" in df.columns else df.columns[0]
                       syms = [normalize_symbol(x) for x in df[col].dropna().tolist()]
                       syms = [s for s in syms if s and len(s) <= 6 and s.replace("-", "").isalnum()]
-                      if len(syms) >= 450:
+                      if 450 <= len(syms) <= 550:
                           print(f"Loaded {len(syms)} S&P 500 tickers from fallback ({url}).", flush=True)
                           return sorted(set(syms))
                   except Exception as exc:
@@ -187,17 +187,17 @@ jobs:
                   )
                   resp.raise_for_status()
                   syms = _extract_tickers_from_tables(pd.read_html(StringIO(resp.text)), ["symbol", "ticker"])
-                  if len(syms) >= 25:
+                  if 25 <= len(syms) <= 35:
                       print(f"Loaded {len(syms)} Dow Jones tickers from Wikipedia.", flush=True)
                       return syms
               except Exception as exc:
                   print(f"Wikipedia Dow Jones fetch failed: {exc}", flush=True)
 
-              return [
+              return sorted(set([
                   "MMM", "AXP", "AMGN", "AAPL", "BA", "CAT", "CVX", "CSCO", "KO", "DIS",
                   "GS", "HD", "HON", "IBM", "JNJ", "JPM", "MCD", "MRK", "MSFT", "NVDA",
-                  "PG", "CRM", "SHW", "TRV", "UNH", "VZ", "V", "WMT", "AMZN", "AXP"
-              ]
+                  "PG", "CRM", "SHW", "TRV", "UNH", "VZ", "V", "WMT", "AMZN"
+              ]))
 
           def fetch_nasdaq100_tickers():
               headers = {"User-Agent": "Mozilla/5.0 (compatible; BacktestBot/1.0)"}
@@ -209,25 +209,12 @@ jobs:
                   )
                   resp.raise_for_status()
                   syms = _extract_tickers_from_tables(pd.read_html(StringIO(resp.text)), ["ticker", "symbol"])
-                  if len(syms) >= 85:
+                  if 85 <= len(syms) <= 120:
                       print(f"Loaded {len(syms)} Nasdaq-100 tickers from Wikipedia.", flush=True)
                       return syms
+                  print(f"WARNING: Unexpected Nasdaq-100 table size={len(syms)}; skipping.", flush=True)
               except Exception as exc:
-                  print(f"Wikipedia Nasdaq-100 fetch failed: {exc}", flush=True)
-
-              for url in [
-                  "https://raw.githubusercontent.com/rreichel3/US-Stock-Symbols/main/nasdaq/nasdaq_tickers.txt",
-              ]:
-                  try:
-                      resp = requests.get(url, headers=headers, timeout=25)
-                      resp.raise_for_status()
-                      lines = [normalize_symbol(x) for x in resp.text.splitlines() if x.strip()]
-                      lines = [s for s in lines if s and len(s) <= 6 and s.replace("-", "").isalnum()]
-                      if len(lines) >= 85:
-                          print(f"Loaded {len(lines)} Nasdaq tickers from fallback ({url}).", flush=True)
-                          return sorted(set(lines))
-                  except Exception as exc:
-                      print(f"Fallback Nasdaq fetch failed ({url}): {exc}", flush=True)
+                  print(f"Wikipedia Nasdaq-100 fetch failed: {exc}; skipping (no full-market fallback).", flush=True)
               return []
 
           def build_universe():
@@ -242,6 +229,9 @@ jobs:
 
               merged = list(dict.fromkeys(custom + sp500 + dow30 + ndx100))
               merged = [s for s in merged if s not in EXCLUDED_FROM_POOL]
+
+              # Hard safety cap: prevent accidental full-market universe expansion
+              assert len(merged) <= 700, f"Universe unexpectedly large: {len(merged)} > 700"
 
               sp_set, dow_set, ndx_set, custom_set = set(sp500), set(dow30), set(ndx100), set(custom)
               universe_df = pd.DataFrame({
