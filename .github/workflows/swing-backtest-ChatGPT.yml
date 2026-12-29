@@ -551,7 +551,8 @@ jobs:
                       fees_usd = pos["entry_fee_usd"] + FEE_PER_SIDE_USD
                       pnl_usd = gross_usd - fees_usd
 
-                      cash += pos["notional_usd"] - pos["entry_fee_usd"] + (exit_price * pos["shares"]) - FEE_PER_SIDE_USD
+                      # Fixed bug: only add net sale proceeds (do NOT double-count notional_usd)
+                      cash += (exit_price * pos["shares"]) - FEE_PER_SIDE_USD
                       trades.append({
                           **pos,
                           "exit_date": date,
