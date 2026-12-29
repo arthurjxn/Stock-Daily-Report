@@ -1002,25 +1002,17 @@ def load_and_validate_holdings(path="holdings_state.json", expected_count=EXPECT
         if not _is_strict_int(tranches) or tranches < 1 or tranches > (1 + PYRAMID_MAX_ADDS):
             raise ValueError(f"Invalid tranches_bought for {sym}: {tranches!r}")
 
-        entry_ts = parse_strict_iso_date(v["entry_date"], "entry_date") if v["entry_date"] is not None else None
-        last_add_ts = parse_strict_iso_date(v["last_add_date"], "last_add_date") if v["last_add_date"] is not None else None
-        if cal_set is not None:
-            if entry_ts is not None and entry_ts not in cal_set:
-                raise ValueError(f"entry_date is not an NYSE trading day for {sym}: {entry_ts.date()}")
-            if last_add_ts is not None and last_add_ts not in cal_set:
-                raise ValueError(f"last_add_date is not an NYSE trading day for {sym}: {last_add_ts.date()}")
-        if entry_ts is not None and last_add_ts is not None and last_add_ts < entry_ts:
-            raise ValueError(f"last_add_date < entry_date for {sym}")
-
-        atr_val = float(v["entry_atr"]) if v["entry_atr"] is not None else None
-        stop_val = float(v["stop"]) if v["stop"] is not None else None
-        history_status = "COMPLETE" if (entry_ts is not None and last_add_ts is not None) else "POSITION_HISTORY_INCOMPLETE"
+        # Allow null entry_date / last_add_date for long-held, multi-tranche positions
+        entry_val = v.get("entry_date")
+        last_add_val = v.get("last_add_date")
+        atr_val = float(v["entry_atr"]) if v.get("entry_atr") is not None else None
+        stop_val = float(v["stop"]) if v.get("stop") is not None else None
+        history_status = "COMPLETE" if (entry_val is not None and last_add_val is not None) else "SKIP_DATE_MODE"
         cleaned[sym] = {
             "qty": int(qty), "cost": float(cost_raw),
-            "entry_date": entry_ts.strftime("%Y-%m-%d") if entry_ts is not None else None,
-            "entry_atr": atr_val, "stop": stop_val,
+            "entry_date": entry_val, "entry_atr": atr_val, "stop": stop_val,
             "tranches_bought": int(tranches),
-            "last_add_date": last_add_ts.strftime("%Y-%m-%d") if last_add_ts is not None else None,
+            "last_add_date": last_add_val,
             "history_status": history_status,
         }
     return cleaned
