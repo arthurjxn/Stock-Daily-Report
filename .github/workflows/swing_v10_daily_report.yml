@@ -40,10 +40,13 @@ jobs:
           REPORT_TO_EMAIL: ${{ secrets.REPORT_TO_EMAIL }}
         run: |
           python - <<'PY'
+          import html
           import os
           import smtplib
+          from email.mime.multipart import MIMEMultipart
           from email.mime.text import MIMEText
           from pathlib import Path
+          from zoneinfo import ZoneInfo
           import numpy as np
           import pandas as pd
           import v10_core as core
@@ -52,7 +55,9 @@ jobs:
           out.mkdir(parents=True, exist_ok=True)
 
           lookback = int(os.environ["LOOKBACK_DAYS"])
-          today = pd.Timestamp.now("UTC").tz_localize(None).normalize()
+          now_utc = pd.Timestamp.now("UTC")
+          today = now_utc.tz_localize(None).normalize()
+          gen_sgt = now_utc.tz_convert(ZoneInfo("Asia/Singapore")).strftime("%Y-%m-%d %H:%M SGT")
           start_dl = today - pd.Timedelta(days=lookback)
           end_dl = today + pd.Timedelta(days=1)
           cal = core.get_nyse_trading_calendar(start_dl, end_dl)
@@ -63,7 +68,7 @@ jobs:
               trading_calendar=cal,
           )
 
-          signal_universe, monitor_universe, _ = core.build_universe(
+          signal_universe, monitor_universe, sources = core.build_universe(
               out_dir=out,
               extra_holdings=list(holdings.keys()),
               require_dow=True,
@@ -74,14 +79,18 @@ jobs:
           try:
               proxy_raw = core.fetch_history(core.PROXY_SYMBOL, start_dl, end_dl)
               regime = core.make_regime(proxy_raw)
+              spy_regime = regime.iloc[-1] if not regime.empty else "UNKNOWN"
           except Exception as exc:
               regime = pd.Series(dtype=object)
+              spy_regime = "UNKNOWN"
               errors.append({"ticker": core.PROXY_SYMBOL, "reason": str(exc)})
 
           try:
               vix_series = core.fetch_history("^VIX", start_dl, end_dl)["Close"]
+              vix_latest = float(vix_series.iloc[-1]) if not vix_series.empty else float("nan")
           except Exception as exc:
               vix_series = pd.Series(dtype=float)
+              vix_latest = float("nan")
               errors.append({"ticker": "^VIX", "reason": str(exc)})
 
           ind_map = {}
@@ -97,40 +106,90 @@ jobs:
 
           pd.DataFrame(errors, columns=["ticker", "reason"]).to_csv(out / "data_errors.csv", index=False)
 
+          def fmt_action_label(action, dec, row, h):
+              stop_val = h.get("stop")
+              close_val = float(row["close"])
+              low_val = float(row["low"])
+              ref_stop = dec.get("close_based_ref_stop")
+              if action == "DATA_MISSING":
+                  return "数据缺失", "无行情数据"
+              if action == "EXIT_STOP":
+                  return "卖出 (触及止损)", f"盘中低点 {low_val:.2f} <= 止损 {float(stop_val):.2f}"
+              if action == "EXIT_SELL_SIGNAL":
+                  reason = "收盘 < MA50 且 MA50 拐头向下"
+                  if stop_val is not None and low_val <= float(stop_val):
+                      reason = f"盘中低点 {low_val:.2f} <= 止损 {float(stop_val):.2f}；且 {reason}"
+                  return "卖出 (趋势转弱)", reason
+              if action.startswith("PYRAMID_ELIGIBLE"):
+                  return "可加仓", dec["reason"]
+              if action.startswith("PYRAMID_"):
+                  note = f"参考止损 {ref_stop:.2f}（非确认）" if np.isfinite(ref_stop) else "缺止损数据"
+                  return "不动 (待确认加仓)", f"{note}；{dec['reason']}"
+              stop_note = f"止损 {float(stop_val):.2f}" if stop_val is not None else (
+                  f"参考止损 {ref_stop:.2f}（非确认）" if np.isfinite(ref_stop) else "无止损"
+              )
+              return "不动 (持有)", f"{stop_note}，未触发退出或加仓"
+
           holdings_rows = []
+          total_mv = 0.0
+          sell_count = 0
+          pyr_ok_count = 0
+          hold_count = 0
           missing_stop_count = 0
           incomplete_hist_count = 0
+          as_of_dates = []
+
           for sym, h in holdings.items():
               if h["stop"] is None:
                   missing_stop_count += 1
               if h["history_status"] != "COMPLETE":
                   incomplete_hist_count += 1
+
               x = ind_map.get(sym)
+              qty = int(h["qty"])
+              cost = float(h["cost"])
               if x is None or x.empty:
                   holdings_rows.append({
-                      "ticker": sym, "qty": h["qty"], "cost": h["cost"],
-                      "action": "DATA_MISSING", "signal": "",
-                      "stop_status": "STOP_DATA_MISSING" if h["stop"] is None else f"{h['stop']:.2f}",
-                      "ref_stop_type": "N/A", "close_based_ref_stop": np.nan,
-                      "history_status": h["history_status"], "reason": "NO_MARKET_DATA",
+                      "ticker": sym, "action_txt": "数据缺失", "qty": qty, "cost": cost,
+                      "close": np.nan, "pnl_pct": np.nan, "stop_txt": "无",
+                      "tranches": int(h["tranches_bought"]), "reason": "NO_MARKET_DATA",
+                      "raw_action": "DATA_MISSING", "history_status": h["history_status"],
                   })
                   continue
+
               last_d = x.index[-1]
+              as_of_dates.append(last_d)
+              row = x.loc[last_d]
+              close_val = float(row["close"])
+              mv = close_val * qty
+              total_mv += mv
+              pnl_pct = (close_val / cost - 1.0) * 100.0 if cost > 0 else np.nan
+
               reg_val = core.get_regime_at_close(regime, last_d)
               pv = vix_series.loc[vix_series.index <= last_d] if not vix_series.empty else pd.Series(dtype=float)
               vix_val = float(pv.iloc[-1]) if not pv.empty else float("nan")
               dec = core.evaluate_daily_decision(
-                  sym, x.loc[last_d], reg_val, vix_val,
+                  sym, row, reg_val, vix_val,
                   holding_state=h, account_state=None,
                   current_date=last_d, trading_calendar=cal, can_signal=True,
               )
+              action = dec["action"]
+              if action.startswith("EXIT_"):
+                  sell_count += 1
+              elif action == "PYRAMID_ELIGIBLE":
+                  pyr_ok_count += 1
+              else:
+                  hold_count += 1
+
+              action_txt, reason_txt = fmt_action_label(action, dec, row, h)
+              stop_txt = f"{float(h['stop']):.2f}" if h["stop"] is not None else (
+                  f"{dec['close_based_ref_stop']:.2f}*" if np.isfinite(dec["close_based_ref_stop"]) else "无"
+              )
               holdings_rows.append({
-                  "ticker": sym, "qty": h["qty"], "cost": h["cost"],
-                  "action": dec["action"], "signal": dec["signal"] or "",
-                  "stop_status": dec["stop_status"],
-                  "ref_stop_type": "CLOSE_BASED_REFERENCE",
-                  "close_based_ref_stop": dec["close_based_ref_stop"],
-                  "history_status": h["history_status"], "reason": dec["reason"],
+                  "ticker": sym, "action_txt": action_txt, "qty": qty, "cost": cost,
+                  "close": close_val, "pnl_pct": pnl_pct, "stop_txt": stop_txt,
+                  "tranches": int(h["tranches_bought"]), "reason": reason_txt,
+                  "raw_action": action, "history_status": h["history_status"],
               })
 
           cand_rows = []
@@ -156,24 +215,108 @@ jobs:
           h_df.to_csv(out / "holdings_decisions.csv", index=False)
           c_df.to_csv(out / "buy_candidates.csv", index=False)
 
-          lines = [
-              f"Swing V10 Daily Report (V1.1.3) | As of {today.strftime('%Y-%m-%d')}",
-              f"Holdings audited: {len(holdings)} | STOP_DATA_MISSING: {missing_stop_count} | POSITION_HISTORY_INCOMPLETE: {incomplete_hist_count}",
-              f"Data errors: {len(errors)} (see data_errors.csv)",
-              f"Buy candidates: {len(c_df)}",
+          data_date_str = max(as_of_dates).strftime("%Y-%m-%d") if as_of_dates else today.strftime("%Y-%m-%d")
+          vix_str = f"{vix_latest:.2f}" if np.isfinite(vix_latest) else "N/A"
+          unaligned_count = sum(1 for r in holdings_rows if r["history_status"] != "COMPLETE")
+
+          # Plain-text fallback
+          text_lines = [
+              f"V10-SP500-DJIA-NDX 每日交易指引 ({data_date_str})",
+              f"生成时间: {gen_sgt} | SPY: {spy_regime} | VIX: {vix_str} | 持仓市值: ${total_mv:,.2f}",
+              f"持仓汇总: 卖出 {sell_count} | 可加仓 {pyr_ok_count} | 不动 {hold_count} | 新买点 {len(c_df)}",
+              f"缺止损: {missing_stop_count} | 数据错误: {len(errors)} | 日期未对齐持仓: {unaligned_count}",
               "",
-              "Note: STOP_DATA_MISSING means no broker-confirmed stop is set; CLOSE_BASED_REFERENCE is NOT a confirmed stop.",
-              "Note: Pyramiding with missing account cash/equity/history returns PYRAMID_CONDITIONAL_DATA_MISSING.",
           ]
-          if not h_df.empty:
-              actionable = h_df[h_df["action"] != "HOLD"]
-              if not actionable.empty:
-                  lines.append("\nActionable / Conditional Holdings:")
-                  for _, r in actionable.iterrows():
-                      lines.append(f"- {r['ticker']}: {r['action']} | stop={r['stop_status']} | hist={r['history_status']} | {r['reason']}")
-          body = "\n".join(lines)
-          (out / "report.txt").write_text(body, encoding="utf-8")
-          print(body)
+          for r in holdings_rows:
+              c_str = f"{r['close']:.2f}" if np.isfinite(r["close"]) else "N/A"
+              p_str = f"{r['pnl_pct']:+.2f}%" if np.isfinite(r["pnl_pct"]) else "N/A"
+              text_lines.append(
+                  f"{r['ticker']} | {r['action_txt']} | {r['qty']} | {r['cost']:.3f} | {c_str} | {p_str} | {r['stop_txt']} | {r['tranches']} | {r['reason']}"
+              )
+          text_body = "\n".join(text_lines)
+          (out / "report.txt").write_text(text_body, encoding="utf-8")
+          print(text_body)
+
+          # HTML table matching mobile reference
+          table_rows_html = []
+          for r in holdings_rows:
+              c_str = f"{r['close']:.2f}" if np.isfinite(r["close"]) else "N/A"
+              if np.isfinite(r["pnl_pct"]):
+                  pnl_color = "#1b7f3b" if r["pnl_pct"] >= 0 else "#c62828"
+                  p_str = f'<span style="color:{pnl_color};font-weight:600;">{r["pnl_pct"]:+.2f}%</span>'
+              else:
+                  p_str = "N/A"
+              act_color = "#c62828" if "卖出" in r["action_txt"] or "缺失" in r["action_txt"] else (
+                  "#1b7f3b" if "可加仓" in r["action_txt"] else "#374151"
+              )
+              table_rows_html.append(
+                  "<tr>"
+                  f"<td style='padding:8px 6px;border:1px solid #d1d5db;font-weight:700;'>{html.escape(r['ticker'])}</td>"
+                  f"<td style='padding:8px 6px;border:1px solid #d1d5db;color:{act_color};font-weight:600;'>{html.escape(r['action_txt'])}</td>"
+                  f"<td style='padding:8px 6px;border:1px solid #d1d5db;text-align:right;'>{r['qty']}</td>"
+                  f"<td style='padding:8px 6px;border:1px solid #d1d5db;text-align:right;'>{r['cost']:.3f}</td>"
+                  f"<td style='padding:8px 6px;border:1px solid #d1d5db;text-align:right;'>{c_str}</td>"
+                  f"<td style='padding:8px 6px;border:1px solid #d1d5db;text-align:right;'>{p_str}</td>"
+                  f"<td style='padding:8px 6px;border:1px solid #d1d5db;text-align:right;'>{html.escape(r['stop_txt'])}</td>"
+                  f"<td style='padding:8px 6px;border:1px solid #d1d5db;text-align:center;'>{r['tranches']}</td>"
+                  f"<td style='padding:8px 6px;border:1px solid #d1d5db;font-size:12px;line-height:1.4;'>{html.escape(r['reason'])}</td>"
+                  "</tr>"
+              )
+
+          if c_df.empty:
+              cand_html = "<p style='color:#6b7280;font-size:13px;'>无新买点</p>"
+          else:
+              c_rows = "".join(
+                  f"<tr><td style='padding:6px;border:1px solid #d1d5db;'>{html.escape(x['ticker'])}</td>"
+                  f"<td style='padding:6px;border:1px solid #d1d5db;'>{html.escape(x['signal'])}</td>"
+                  f"<td style='padding:6px;border:1px solid #d1d5db;'>{html.escape(x['regime'])}</td>"
+                  f"<td style='padding:6px;border:1px solid #d1d5db;'>{html.escape(x['reason'])}</td></tr>"
+                  for _, x in c_df.iterrows()
+              )
+              cand_html = (
+                  "<table style='border-collapse:collapse;width:100%;font-size:13px;'>"
+                  "<tr style='background:#f3f4f6;'><th>代码</th><th>信号</th><th>状态</th><th>说明</th></tr>"
+                  f"{c_rows}</table>"
+              )
+
+          html_body = f"""<!DOCTYPE html>
+          <html><body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#111827;margin:0;padding:16px;">
+            <h2 style="margin:0 0 8px 0;">V10-SP500-DJIA-NDX 每日交易指引 ({html.escape(data_date_str)})</h2>
+            <p style="margin:4px 0;font-size:13px;color:#374151;">
+              生成时间: {html.escape(gen_sgt)} | SPY: <b>{html.escape(str(spy_regime))}</b> | VIX: <b>{html.escape(vix_str)}</b> | 持仓市值: <b>${total_mv:,.2f}</b>
+            </p>
+            <p style="margin:4px 0;font-size:13px;color:#374151;">
+              持仓汇总: 卖出 {sell_count} | 可加仓 {pyr_ok_count} | 不动 {hold_count} | 新买点 {len(c_df)}
+            </p>
+            <p style="margin:4px 0 14px 0;font-size:12px;color:#6b7280;">
+              数据源: {html.escape(str(sources))} | 缺止损: {missing_stop_count} | 数据错误: {len(errors)} | 日期未对齐持仓: {unaligned_count}
+            </p>
+            <h3 style="margin:12px 0 8px 0;">一、实际持仓操作指引</h3>
+            <div style="overflow-x:auto;">
+              <table style="border-collapse:collapse;width:100%;font-size:13px;">
+                <thead>
+                  <tr style="background:#1f2937;color:#ffffff;">
+                    <th style="padding:8px 6px;border:1px solid #d1d5db;">代码</th>
+                    <th style="padding:8px 6px;border:1px solid #d1d5db;">指引</th>
+                    <th style="padding:8px 6px;border:1px solid #d1d5db;">股数</th>
+                    <th style="padding:8px 6px;border:1px solid #d1d5db;">成本</th>
+                    <th style="padding:8px 6px;border:1px solid #d1d5db;">收盘</th>
+                    <th style="padding:8px 6px;border:1px solid #d1d5db;">浮盈亏</th>
+                    <th style="padding:8px 6px;border:1px solid #d1d5db;">有效止损</th>
+                    <th style="padding:8px 6px;border:1px solid #d1d5db;">批数</th>
+                    <th style="padding:8px 6px;border:1px solid #d1d5db;">说明</th>
+                  </tr>
+                </thead>
+                <tbody>{''.join(table_rows_html)}</tbody>
+              </table>
+            </div>
+            <p style="margin:8px 0 14px 0;font-size:11px;color:#6b7280;">
+              * 带星号为收盘参考止损（ATR×2.5），非券商确认止损；当前无建仓日期时跳过加仓触发。
+            </p>
+            <h3 style="margin:12px 0 8px 0;">二、新买点候选</h3>
+            {cand_html}
+          </body></html>"""
+          (out / "report.html").write_text(html_body, encoding="utf-8")
 
           gmail_user = os.environ.get("GMAIL_USER", "").strip()
           gmail_pass = os.environ.get("GMAIL_APP_PASSWORD", "").strip()
@@ -186,10 +329,12 @@ jobs:
               )
 
           recipients = [addr.strip() for addr in report_to.split(",") if addr.strip()]
-          msg = MIMEText(body, "plain", "utf-8")
-          msg["Subject"] = f"Swing V10 Daily Report ({today.strftime('%Y-%m-%d')}) | Err:{len(errors)} | NoStop:{missing_stop_count}"
+          msg = MIMEMultipart("alternative")
+          msg["Subject"] = f"V10-SP500-DJIA-NDX 每日交易指引 ({data_date_str}) | 卖出:{sell_count} | 错:{len(errors)}"
           msg["From"] = gmail_user
           msg["To"] = ", ".join(recipients)
+          msg.attach(MIMEText(text_body, "plain", "utf-8"))
+          msg.attach(MIMEText(html_body, "html", "utf-8"))
 
           with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as s:
               s.ehlo()
