@@ -688,6 +688,8 @@ jobs:
 
                   candidates = []
                   for symbol, x in data.items():
+                      if date not in x.index:
+                          continue
                       prev_dates = x.index[x.index < date]
                       if len(prev_dates) == 0:
                           continue
@@ -710,6 +712,8 @@ jobs:
                   for _, _, symbol, x, signal_date, sig in candidates:
                       if len(open_positions) >= MAX_OPEN_POSITIONS:
                           break
+                      if date not in x.index:
+                          continue
 
                       bar = x.loc[date]
                       entry_raw = float(bar["open"])
