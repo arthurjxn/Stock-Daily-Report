@@ -979,7 +979,15 @@ jobs:
                 python - <<'PY'
           import pandas as pd
           df = pd.read_csv("backtest_results/universe_sources.csv")
-          print(df.to_markdown(index=False))
+          if df.empty:
+              print("No universe source rows.")
+          else:
+              cols = list(df.columns)
+              print("| " + " | ".join(cols) + " |")
+              print("| " + " | ".join(["---"] * len(cols)) + " |")
+              for _, r in df.iterrows():
+                  vals = [str(r[c]).replace("|", "\\|") for c in cols]
+                  print("| " + " | ".join(vals) + " |")
           PY
               fi
             } >> "$GITHUB_STEP_SUMMARY"
