@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "updated_at": "2026-12-30",
+  "excluded_from_pool": ["SPY", "QQQ", "VOO", "DIA"],
+  "custom_tickers": [
+    "UNH", "GOOG", "MCD", "COHR", "ASTH", "POET",
+    "MIRM", "HRL", "NVO", "IREN", "FN", "VSH",
+    "RKLB", "AEHR", "MRNA", "OKLO", "CRDO"
+  ],
+  "sp400_fallback": [
+    "AA", "AAL", "AAON", "ACI", "ACM", "ADC", "AEIS"
+  ],
+  "russell2000_candidates": [],
+  "russell2000_top100_override": []
+}
