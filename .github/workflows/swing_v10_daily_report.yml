@@ -35,11 +35,9 @@ jobs:
         env:
           HOLDINGS_PATH: ${{ inputs.holdings_path }}
           LOOKBACK_DAYS: ${{ inputs.lookback_days }}
-          SMTP_HOST: ${{ secrets.SMTP_HOST }}
-          SMTP_PORT: ${{ secrets.SMTP_PORT }}
-          SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_PASS: ${{ secrets.SMTP_PASS }}
-          MAIL_TO: ${{ secrets.MAIL_TO }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          REPORT_TO_EMAIL: ${{ secrets.REPORT_TO_EMAIL }}
         run: |
           python - <<'PY'
           import os
@@ -54,7 +52,7 @@ jobs:
           out.mkdir(parents=True, exist_ok=True)
 
           lookback = int(os.environ["LOOKBACK_DAYS"])
-          today = pd.Timestamp.utcnow().tz_localize(None).normalize()
+          today = pd.Timestamp.now("UTC").tz_localize(None).normalize()
           start_dl = today - pd.Timedelta(days=lookback)
           end_dl = today + pd.Timedelta(days=1)
           cal = core.get_nyse_trading_calendar(start_dl, end_dl)
@@ -99,7 +97,6 @@ jobs:
 
           pd.DataFrame(errors, columns=["ticker", "reason"]).to_csv(out / "data_errors.csv", index=False)
 
-          # Evaluate holdings (explicitly flagging STOP_DATA_MISSING & POSITION_HISTORY_INCOMPLETE)
           holdings_rows = []
           missing_stop_count = 0
           incomplete_hist_count = 0
@@ -136,7 +133,6 @@ jobs:
                   "history_status": h["history_status"], "reason": dec["reason"],
               })
 
-          # Evaluate new buy candidates across signal_universe
           cand_rows = []
           for sym in signal_universe:
               if sym in holdings:
@@ -179,16 +175,29 @@ jobs:
           (out / "report.txt").write_text(body, encoding="utf-8")
           print(body)
 
-          smtp_host = os.environ.get("SMTP_HOST", "")
-          if smtp_host and os.environ.get("MAIL_TO"):
-              msg = MIMEText(body, "plain", "utf-8")
-              msg["Subject"] = f"Swing V10 Daily Report ({today.strftime('%Y-%m-%d')}) | Err:{len(errors)} | NoStop:{missing_stop_count}"
-              msg["From"] = os.environ.get("SMTP_USER", "")
-              msg["To"] = os.environ["MAIL_TO"]
-              with smtplib.SMTP(smtp_host, int(os.environ.get("SMTP_PORT", "587"))) as s:
-                  s.starttls()
-                  s.login(os.environ["SMTP_USER"], os.environ["SMTP_PASS"])
-                  s.send_message(msg)
+          gmail_user = os.environ.get("GMAIL_USER", "").strip()
+          gmail_pass = os.environ.get("GMAIL_APP_PASSWORD", "").strip()
+          report_to = os.environ.get("REPORT_TO_EMAIL", "").strip() or gmail_user
+
+          if not (gmail_user and gmail_pass and report_to):
+              raise RuntimeError(
+                  f"Missing Gmail secrets: GMAIL_USER={bool(gmail_user)}, "
+                  f"GMAIL_APP_PASSWORD={bool(gmail_pass)}, REPORT_TO_EMAIL={bool(report_to)}"
+              )
+
+          recipients = [addr.strip() for addr in report_to.split(",") if addr.strip()]
+          msg = MIMEText(body, "plain", "utf-8")
+          msg["Subject"] = f"Swing V10 Daily Report ({today.strftime('%Y-%m-%d')}) | Err:{len(errors)} | NoStop:{missing_stop_count}"
+          msg["From"] = gmail_user
+          msg["To"] = ", ".join(recipients)
+
+          with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as s:
+              s.ehlo()
+              s.starttls()
+              s.ehlo()
+              s.login(gmail_user, gmail_pass)
+              s.send_message(msg)
+          print(f"EMAIL SENT to {recipients}")
           PY
 
       - name: Upload Daily Report Artifacts
