@@ -1,4 +1,4 @@
-name: Swing Strategy Historical Backtest V12-SP500 (Moomoo US Earnings-Safe)
+name: Swing Strategy Historical Backtest V10-SP500-DJIA-NDX (Moomoo US)
 
 on:
   workflow_dispatch:
@@ -20,7 +20,7 @@ permissions:
 jobs:
   backtest:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 300
 
     steps:
       - uses: actions/checkout@v4
@@ -62,7 +62,7 @@ jobs:
           warnings.filterwarnings("ignore")
 
           # ============================================================
-          # 1. CONFIGURATION (V12-SP500 = V12 EARNINGS-SAFE + FULL S&P 500)
+          # 1. CONFIGURATION (RESTORED V10 + S&P 500 + DOW 30 + NASDAQ-100)
           # ============================================================
 
           OUT = Path("backtest_results")
@@ -76,21 +76,12 @@ jobs:
               raise ValueError("START_DATE must be earlier than END_DATE")
 
           INITIAL_CAPITAL = 50000.0
-          STRONG_INITIAL_BUDGET_PCT = 0.60
-          MAX_SYMBOL_BUDGET_PCT = 1.00
-          DISABLE_POSITION_CAPS = True
+          STRONG_INITIAL_BUDGET_PCT = 0.60   # Strong signal initial allocation (60%)
+          MAX_SYMBOL_BUDGET_PCT = 1.00       # Single stock cap (100%)
+          DISABLE_POSITION_CAPS = True       # No RISK_PCT / HIGH_VOL / LEVERAGED caps
 
           FEE_PER_SIDE_USD = 1.5
           SLIPPAGE_BPS = 10.0
-
-          # Earnings risk control (from V12)
-          ENABLE_EARNINGS_EXIT = True
-          EARNINGS_EXIT_DAYS_BEFORE = 2
-          POST_EARNINGS_CONFIRM_DAYS = 2
-
-          # Restored V10/V12 market regime & VIX filters
-          ALLOW_RISK_OFF_ENTRY = False
-          PANIC_VIX_THRESHOLD = 30.0
 
           # Wide stop to avoid whip-outs; hold until MA50 trend reversal
           STOP_ATR = 2.5
@@ -98,19 +89,19 @@ jobs:
           ENABLE_TRAILING_STOP = False
           ENABLE_SCALE_OUT = False
 
-          # Gap-up + high volume pullback event
+          # Gap-up + high volume pullback event (1-2 days after earnings/catalyst)
           ENABLE_GAP_UP_PULLBACK = True
           GAP_UP_MIN_PCT = 10.0
           GAP_UP_MIN_RVOL = 2.0
 
-          # Restored V10/V12 pyramiding cadence
+          # Pyramiding up to 100% single-stock budget
           ENABLE_PYRAMIDING = True
           PYRAMID_MIN_PROFIT_ATR = 1.5
-          PYRAMID_STEP_BUDGET_PCT = 0.40
+          PYRAMID_STEP_BUDGET_PCT = 0.40     # Add remaining 40% to reach 100%
           PYRAMID_MIN_DAYS_GAP = 1
           PYRAMID_MAX_ADDS = 2
 
-          # V10/V12 stricter buy filters
+          # V10 stricter buy filters
           STRICT_UPTREND_ONLY = False
           MAX_ATR_PCT_NON_DEFENSIVE = 6.5
           MIN_ADV_USD = 5_000_000
@@ -120,6 +111,7 @@ jobs:
           BREAKOUT_MIN_CLOSE_POS = 0.70
           MAX_OPEN_POSITIONS = 10
 
+          # Original custom pool (kept + merged with S&P 500, Dow 30, Nasdaq-100)
           CUSTOM_TICKERS = """
           UNH,GOOG,MCD,COHR,ASTH,HRL,MIRM,NVO,POET,CVS,VSH,IREN,FN,AAPL,AEHR,
           RKLB,MSTR,BAC,EVAX,OMDA,NOK,ONDS,CRDO,RMBS,CMPX,ACMR,GRCE,SOUN,XE,OKLO,
@@ -128,19 +120,31 @@ jobs:
           """
 
           PROXY_SYMBOL = "SPY"
-          EXCLUDED_FROM_POOL = {"SPY", "QQQ", "VOO"}
+          EXCLUDED_FROM_POOL = {"SPY", "QQQ", "VOO", "DIA"}
           DEFENSIVE = {"JNJ", "UNH", "CVS", "HRL", "MCD", "WMT", "MO", "VPU", "XOM"}
 
           # ============================================================
-          # 2. UNIVERSE FETCHERS (S&P 500 + CUSTOM POOL)
+          # 2. UNIVERSE FETCHERS (CUSTOM + S&P 500 + DOW 30 + NASDAQ-100)
           # ============================================================
 
           def normalize_symbol(sym):
               return str(sym).strip().upper().replace(".", "-")
 
+          def _extract_tickers_from_tables(tables, candidate_cols):
+              found = []
+              for t in tables:
+                  cols = {str(c).strip().lower(): c for c in t.columns}
+                  for cand in candidate_cols:
+                      if cand in cols:
+                          col = cols[cand]
+                          syms = [normalize_symbol(x) for x in t[col].dropna().tolist()]
+                          syms = [s for s in syms if s and len(s) <= 6 and s.replace("-", "").isalnum()]
+                          if len(syms) > len(found):
+                              found = syms
+              return sorted(set(found))
+
           def fetch_sp500_tickers():
               headers = {"User-Agent": "Mozilla/5.0 (compatible; BacktestBot/1.0)"}
-
               try:
                   resp = requests.get(
                       "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies",
@@ -148,37 +152,82 @@ jobs:
                       timeout=25
                   )
                   resp.raise_for_status()
-                  tables = pd.read_html(StringIO(resp.text))
-                  for t in tables:
-                      cols = [str(c).strip().lower() for c in t.columns]
-                      if "symbol" in cols:
-                          col = t.columns[cols.index("symbol")]
-                          syms = [normalize_symbol(x) for x in t[col].dropna().tolist()]
-                          syms = [s for s in syms if s and s.replace("-", "").isalnum()]
-                          if len(syms) >= 450:
-                              print(f"Loaded {len(syms)} S&P 500 tickers from Wikipedia.", flush=True)
-                              return sorted(set(syms))
+                  syms = _extract_tickers_from_tables(pd.read_html(StringIO(resp.text)), ["symbol"])
+                  if len(syms) >= 450:
+                      print(f"Loaded {len(syms)} S&P 500 tickers from Wikipedia.", flush=True)
+                      return syms
               except Exception as exc:
                   print(f"Wikipedia S&P 500 fetch failed: {exc}", flush=True)
 
-              fallback_urls = [
+              for url in [
                   "https://raw.githubusercontent.com/datasets/s-and-p-500-companies/main/data/constituents.csv",
                   "https://datahub.io/core/s-and-p-500-companies/r/constituents.csv",
-              ]
-              for url in fallback_urls:
+              ]:
                   try:
                       resp = requests.get(url, headers=headers, timeout=25)
                       resp.raise_for_status()
                       df = pd.read_csv(StringIO(resp.text))
                       col = "Symbol" if "Symbol" in df.columns else df.columns[0]
                       syms = [normalize_symbol(x) for x in df[col].dropna().tolist()]
-                      syms = [s for s in syms if s and s.replace("-", "").isalnum()]
+                      syms = [s for s in syms if s and len(s) <= 6 and s.replace("-", "").isalnum()]
                       if len(syms) >= 450:
                           print(f"Loaded {len(syms)} S&P 500 tickers from fallback ({url}).", flush=True)
                           return sorted(set(syms))
                   except Exception as exc:
                       print(f"Fallback S&P 500 fetch failed ({url}): {exc}", flush=True)
+              return []
 
+          def fetch_dow_tickers():
+              headers = {"User-Agent": "Mozilla/5.0 (compatible; BacktestBot/1.0)"}
+              try:
+                  resp = requests.get(
+                      "https://en.wikipedia.org/wiki/Dow_Jones_Industrial_Average",
+                      headers=headers,
+                      timeout=25
+                  )
+                  resp.raise_for_status()
+                  syms = _extract_tickers_from_tables(pd.read_html(StringIO(resp.text)), ["symbol", "ticker"])
+                  if len(syms) >= 25:
+                      print(f"Loaded {len(syms)} Dow Jones tickers from Wikipedia.", flush=True)
+                      return syms
+              except Exception as exc:
+                  print(f"Wikipedia Dow Jones fetch failed: {exc}", flush=True)
+
+              return [
+                  "MMM", "AXP", "AMGN", "AAPL", "BA", "CAT", "CVX", "CSCO", "KO", "DIS",
+                  "GS", "HD", "HON", "IBM", "JNJ", "JPM", "MCD", "MRK", "MSFT", "NVDA",
+                  "PG", "CRM", "SHW", "TRV", "UNH", "VZ", "V", "WMT", "AMZN", "AXP"
+              ]
+
+          def fetch_nasdaq100_tickers():
+              headers = {"User-Agent": "Mozilla/5.0 (compatible; BacktestBot/1.0)"}
+              try:
+                  resp = requests.get(
+                      "https://en.wikipedia.org/wiki/Nasdaq-100",
+                      headers=headers,
+                      timeout=25
+                  )
+                  resp.raise_for_status()
+                  syms = _extract_tickers_from_tables(pd.read_html(StringIO(resp.text)), ["ticker", "symbol"])
+                  if len(syms) >= 85:
+                      print(f"Loaded {len(syms)} Nasdaq-100 tickers from Wikipedia.", flush=True)
+                      return syms
+              except Exception as exc:
+                  print(f"Wikipedia Nasdaq-100 fetch failed: {exc}", flush=True)
+
+              for url in [
+                  "https://raw.githubusercontent.com/rreichel3/US-Stock-Symbols/main/nasdaq/nasdaq_tickers.txt",
+              ]:
+                  try:
+                      resp = requests.get(url, headers=headers, timeout=25)
+                      resp.raise_for_status()
+                      lines = [normalize_symbol(x) for x in resp.text.splitlines() if x.strip()]
+                      lines = [s for s in lines if s and len(s) <= 6 and s.replace("-", "").isalnum()]
+                      if len(lines) >= 85:
+                          print(f"Loaded {len(lines)} Nasdaq tickers from fallback ({url}).", flush=True)
+                          return sorted(set(lines))
+                  except Exception as exc:
+                      print(f"Fallback Nasdaq fetch failed ({url}): {exc}", flush=True)
               return []
 
           def build_universe():
@@ -188,23 +237,30 @@ jobs:
                   if x.strip()
               ]
               sp500 = fetch_sp500_tickers()
-              merged = list(dict.fromkeys(custom + sp500))
+              dow30 = fetch_dow_tickers()
+              ndx100 = fetch_nasdaq100_tickers()
+
+              merged = list(dict.fromkeys(custom + sp500 + dow30 + ndx100))
               merged = [s for s in merged if s not in EXCLUDED_FROM_POOL]
 
+              sp_set, dow_set, ndx_set, custom_set = set(sp500), set(dow30), set(ndx100), set(custom)
               universe_df = pd.DataFrame({
                   "ticker": merged,
-                  "in_custom_pool": [s in set(custom) for s in merged],
-                  "in_sp500": [s in set(sp500) for s in merged],
+                  "in_custom_pool": [s in custom_set for s in merged],
+                  "in_sp500": [s in sp_set for s in merged],
+                  "in_dow30": [s in dow_set for s in merged],
+                  "in_nasdaq100": [s in ndx_set for s in merged],
               })
               universe_df.to_csv(OUT / "universe_tickers.csv", index=False)
               print(
-                  f"Universe built: total={len(merged)}, custom={len(set(custom))}, sp500={len(set(sp500))}",
+                  f"Universe built: total={len(merged)}, custom={len(custom_set)}, "
+                  f"sp500={len(sp_set)}, dow30={len(dow_set)}, ndx100={len(ndx_set)}",
                   flush=True
               )
               return merged
 
           # ============================================================
-          # 3. DATA HELPERS & EARNINGS CALENDAR
+          # 3. DATA HELPERS & RETRIES
           # ============================================================
 
           def normalize_history(df):
@@ -269,18 +325,6 @@ jobs:
                       time.sleep(1.5 * (attempt + 1) + random.random())
 
               raise RuntimeError(f"Failed {symbol}; last error={last_error}")
-
-          def fetch_earnings_dates(symbol):
-              try:
-                  ed = yf.Ticker(symbol).get_earnings_dates(limit=80)
-                  if ed is None or ed.empty:
-                      return []
-                  idx = pd.DatetimeIndex(ed.index)
-                  if idx.tz is not None:
-                      idx = idx.tz_localize(None)
-                  return sorted(set(idx.normalize()))
-              except Exception:
-                  return []
 
           # ============================================================
           # 4. TECHNICAL INDICATORS
@@ -364,59 +408,20 @@ jobs:
               return out
 
           # ============================================================
-          # 5. EARNINGS WINDOW HELPERS
+          # 5. BUY / SELL CLASSIFICATION (V10 TREND-HOLD)
           # ============================================================
 
-          def days_to_next_earnings(ed_list, date):
-              future = [d for d in ed_list if d >= date]
-              if not future:
-                  return None
-              return (future[0] - date).days
-
-          def in_post_earnings_confirm_window(ed_list, date):
-              for d in ed_list:
-                  diff = (date - d).days
-                  if 0 <= diff < POST_EARNINGS_CONFIRM_DAYS:
-                      return True
-              return False
-
-          def post_earnings_direction_confirmed(x, ed_list, date):
-              recent = [d for d in ed_list if 0 <= (date - d).days <= POST_EARNINGS_CONFIRM_DAYS]
-              if not recent:
-                  return True
-              ed = recent[-1]
-              bars = x.loc[(x.index >= ed) & (x.index <= date)]
-              if bars.empty:
-                  return False
-              last = bars.iloc[-1]
-              return bool(last["close"] >= last["open"]) and bool(last["close"] >= last["ma50"])
-
-          # ============================================================
-          # 6. BUY / SELL CLASSIFICATION
-          # ============================================================
-
-          def classify_buy_signal(symbol, z, regime_state, vix, ed_list, date, x):
+          def classify_buy_signal(symbol, z, regime_state, vix):
               price = float(z["close"])
               adv_usd = float(z["adv20"])
-              panic = pd.notna(vix) and float(vix) >= PANIC_VIX_THRESHOLD
+              panic = pd.notna(vix) and float(vix) >= 30
               risk_off = regime_state == "RISK_OFF"
               defensive = symbol in DEFENSIVE
 
-              if panic:
-                  return None
-              if risk_off and (not ALLOW_RISK_OFF_ENTRY):
+              if risk_off or panic:
                   return None
               if STRICT_UPTREND_ONLY and regime_state != "UPTREND":
                   return None
-
-              if ENABLE_EARNINGS_EXIT and ed_list:
-                  d_next = days_to_next_earnings(ed_list, date)
-                  if d_next is not None and d_next <= EARNINGS_EXIT_DAYS_BEFORE:
-                      return None
-                  if in_post_earnings_confirm_window(ed_list, date):
-                      return None
-                  if not post_earnings_direction_confirmed(x, ed_list, date):
-                      return None
 
               if ENABLE_GAP_UP_PULLBACK and bool(z["gap_up_pullback"]):
                   return ("GAP_UP_PULLBACK", STOP_ATR, 1.0, True)
@@ -447,7 +452,7 @@ jobs:
               return (float(z["close"]) < float(z["ma50"])) and (not bool(z["ma50_up"]))
 
           # ============================================================
-          # 7. MARKET REGIME (US SPY)
+          # 6. MARKET REGIME (US SPY)
           # ============================================================
 
           def make_regime(proxy_df):
@@ -468,7 +473,7 @@ jobs:
               symbols = build_universe()
               print(f"Downloading {len(symbols)} US tickers from {START.date()} to {END_INPUT.date()}...", flush=True)
 
-              data, earnings_map, errors, download_status = {}, {}, [], []
+              data, errors, download_status = {}, [], []
               DOWNLOAD_START = START - pd.Timedelta(days=420)
 
               for i, symbol in enumerate(symbols, 1):
@@ -480,7 +485,6 @@ jobs:
                           download_status.append({"ticker": symbol, "status": "SKIPPED", "rows": len(raw), "reason": msg})
                           continue
                       data[symbol] = indicators(raw)
-                      earnings_map[symbol] = fetch_earnings_dates(symbol) if ENABLE_EARNINGS_EXIT else []
                       download_status.append({"ticker": symbol, "status": "OK", "rows": len(raw), "reason": ""})
                       if i % 25 == 0 or i == len(symbols):
                           print(f"[{i}/{len(symbols)}] OK {symbol} ({len(raw)} bars)", flush=True)
@@ -489,7 +493,7 @@ jobs:
                       errors.append({"ticker": symbol, "error": msg})
                       download_status.append({"ticker": symbol, "status": "FAILED", "rows": 0, "reason": msg})
                       print(f"[{i}/{len(symbols)}] ERROR {symbol}: {msg}", flush=True)
-                  time.sleep(0.15)
+                  time.sleep(0.10)
 
               pd.DataFrame(download_status).to_csv(OUT / "download_status.csv", index=False)
 
@@ -511,7 +515,6 @@ jobs:
 
               for symbol, x in data.items():
                   dates = x.index[(x.index >= START) & (x.index < END)]
-                  ed_list = earnings_map.get(symbol, [])
                   for date in dates:
                       state = get_regime_at(regime, date)
                       if state == "UNKNOWN":
@@ -524,7 +527,7 @@ jobs:
                       adv_usd = float(row["adv20"])
                       if not np.isfinite(adv_usd) or adv_usd < MIN_ADV_USD:
                           continue
-                      sig = classify_buy_signal(symbol, row, state, vix_value, ed_list, date, x)
+                      sig = classify_buy_signal(symbol, row, state, vix_value)
                       if sig:
                           signal_rows.append({
                               "ticker": symbol, "date": date, "signal": sig[0],
@@ -591,8 +594,7 @@ jobs:
 
               def finalize_cycle(pos, exit_date, exit_regime, exit_gap_pct):
                   primary_reason = (
-                      "EARNINGS_EXIT" if "EARNINGS_EXIT" in pos["exit_reasons"]
-                      else "STOP" if "STOP" in pos["exit_reasons"]
+                      "STOP" if "STOP" in pos["exit_reasons"]
                       else "SELL_SIGNAL" if "SELL_SIGNAL" in pos["exit_reasons"]
                       else pos["exit_reasons"][-1] if pos["exit_reasons"] else "END_OF_TEST"
                   )
@@ -627,16 +629,6 @@ jobs:
                       bar_close = float(bar["close"])
                       gap_pct = float(bar["gap_pct"]) if pd.notna(bar["gap_pct"]) else 0.0
 
-                      if ENABLE_EARNINGS_EXIT:
-                          ed_list = earnings_map.get(pos["ticker"], [])
-                          d_next = days_to_next_earnings(ed_list, date)
-                          if d_next is not None and d_next <= EARNINGS_EXIT_DAYS_BEFORE:
-                              close_position_tranche(
-                                  pos, pos["shares"], bar_close, date, day_regime, gap_pct, "EARNINGS_EXIT", "EXIT"
-                              )
-                              finalize_cycle(pos, date, day_regime, gap_pct)
-                              continue
-
                       if bar_low <= pos["stop"]:
                           close_position_tranche(
                               pos, pos["shares"], pos["stop"], date, day_regime, gap_pct, "STOP", "EXIT"
@@ -657,11 +649,7 @@ jobs:
                   mtm = cash + sum(position_market_value_usd(pos, date) for pos in open_positions)
                   equity_rows.append({"date": date, "equity": mtm, "cash": cash, "open_positions": len(open_positions)})
 
-                  prior_vix = vix.loc[vix.index <= date] if not vix.empty else pd.Series(dtype=float)
-                  vix_value = prior_vix.iloc[-1] if not prior_vix.empty else np.nan
-                  panic_now = pd.notna(vix_value) and float(vix_value) >= PANIC_VIX_THRESHOLD
-
-                  if ENABLE_PYRAMIDING and (day_regime != "RISK_OFF") and (not panic_now):
+                  if ENABLE_PYRAMIDING and day_regime != "RISK_OFF":
                       for pos in open_positions:
                           if pos["tranches_bought"] >= (1 + PYRAMID_MAX_ADDS):
                               continue
@@ -669,16 +657,6 @@ jobs:
                           x = data[symbol]
                           if date not in x.index:
                               continue
-                          ed_list = earnings_map.get(symbol, [])
-                          if ENABLE_EARNINGS_EXIT and ed_list:
-                              d_next = days_to_next_earnings(ed_list, date)
-                              if d_next is not None and d_next <= EARNINGS_EXIT_DAYS_BEFORE:
-                                  continue
-                              if in_post_earnings_confirm_window(ed_list, date):
-                                  continue
-                              if not post_earnings_direction_confirmed(x, ed_list, date):
-                                  continue
-
                           prev_dates = x.index[x.index < date]
                           if len(prev_dates) == 0:
                               continue
@@ -859,13 +837,12 @@ jobs:
                   "start_date": str(START.date()),
                   "end_date_inclusive": str(END_INPUT.date()),
                   "initial_capital_usd": INITIAL_CAPITAL,
-                  "earnings_exit_days_before": EARNINGS_EXIT_DAYS_BEFORE,
-                  "post_earnings_confirm_days": POST_EARNINGS_CONFIRM_DAYS,
-                  "allow_risk_off_entry": ALLOW_RISK_OFF_ENTRY,
-                  "panic_vix_threshold": PANIC_VIX_THRESHOLD,
-                  "pyramid_max_adds": PYRAMID_MAX_ADDS,
-                  "pyramid_min_days_gap": PYRAMID_MIN_DAYS_GAP,
-                  "pyramid_min_profit_atr": PYRAMID_MIN_PROFIT_ATR,
+                  "strong_initial_budget_pct": STRONG_INITIAL_BUDGET_PCT,
+                  "max_symbol_budget_pct": MAX_SYMBOL_BUDGET_PCT,
+                  "disable_position_caps": DISABLE_POSITION_CAPS,
+                  "stop_atr": STOP_ATR,
+                  "enable_scale_out": ENABLE_SCALE_OUT,
+                  "enable_trailing_stop": ENABLE_TRAILING_STOP,
                   "final_equity_usd": float(equity["equity"].iloc[-1]) if not equity.empty else np.nan,
                   "total_return_pct": total_return,
                   "annualized_return_pct": ann_ret,
@@ -874,7 +851,7 @@ jobs:
                   "avg_cash_ratio_pct": float((equity["cash"] / equity["equity"]).mean() * 100) if not equity.empty else np.nan,
                   "closed_cycles": len(trade_df),
                   "total_fills": len(fills_df),
-                  "earnings_exit_cycles": int((trade_df["exit_reason"] == "EARNINGS_EXIT").sum()) if not trade_df.empty else 0,
+                  "avg_holding_days": float(trade_df["days"].mean()) if not trade_df.empty else np.nan,
                   "win_rate_pct": float((trade_df["net_pnl"] > 0).mean() * 100) if not trade_df.empty else np.nan,
                   "total_net_pnl_usd": float(trade_df["net_pnl"].sum()) if not trade_df.empty else 0.0,
                   "total_fees_usd": float(trade_df["fees_usd"].sum()) if not trade_df.empty else 0.0,
@@ -888,7 +865,7 @@ jobs:
                   plt.figure(figsize=(11, 5))
                   plt.plot(equity["date"], equity["equity"], label="Strategy equity")
                   plt.axhline(INITIAL_CAPITAL, linestyle="--", label="Initial capital")
-                  plt.title("Swing Strategy Backtest Equity Curve V12-SP500 (Moomoo US Earnings-Safe)")
+                  plt.title("Swing Strategy Backtest Equity Curve V10-SP500-DJIA-NDX (Moomoo US)")
                   plt.xlabel("Date")
                   plt.ylabel("Equity (USD)")
                   plt.legend()
@@ -905,7 +882,7 @@ jobs:
                   plt.savefig(OUT / "drawdown.png", dpi=140)
                   plt.close()
 
-              print("BACKTEST V12-SP500 COMPLETE", flush=True)
+              print("BACKTEST V10-SP500-DJIA-NDX COMPLETE", flush=True)
 
           try:
               main()
@@ -920,7 +897,7 @@ jobs:
         run: |
           if [ -f backtest_results/summary.csv ]; then
             {
-              echo "### Backtest V12-SP500 Summary (Moomoo US Earnings-Safe)"
+              echo "### Backtest V10-SP500-DJIA-NDX Summary (Moomoo US)"
               python - <<'PY'
           import pandas as pd
           df = pd.read_csv("backtest_results/summary.csv")
@@ -939,7 +916,7 @@ jobs:
       - name: Upload backtest results
         uses: actions/upload-artifact@v4
         with:
-          name: swing-backtest-v12-sp500-moomoo-results
+          name: swing-backtest-v10-sp500-djia-ndx-moomoo-results
           path: backtest_results/
           if-no-files-found: warn
           retention-days: 90
