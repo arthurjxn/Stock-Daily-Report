@@ -1,4 +1,4 @@
-name: Swing Strategy Historical Backtest V3
+name: Swing Strategy Historical Backtest V3 (US Only)
 
 on:
   workflow_dispatch:
@@ -60,7 +60,7 @@ jobs:
           warnings.filterwarnings("ignore")
 
           # ============================================================
-          # 1. CONFIGURATION
+          # 1. CONFIGURATION (US ONLY)
           # ============================================================
 
           OUT = Path("backtest_results")
@@ -73,8 +73,8 @@ jobs:
           if START >= END:
               raise ValueError("START_DATE must be earlier than END_DATE")
 
-          INITIAL_CAPITAL = 10000.0
-          ORDER_BUDGET = 1000.0
+          INITIAL_CAPITAL = 50000.0
+          ORDER_BUDGET = 10000.0
           RISK_PCT = 0.02
 
           COST_BPS = 20.0
@@ -87,42 +87,11 @@ jobs:
           MIN_ADV_USD = 2_000_000
           MAX_OPEN_POSITIONS = 10
 
-          # Approximate USD value of one unit of local currency.
-          # Static assumptions, not historical FX rates.
-          FX_TO_USD = {
-              "US": 1.0,
-              "HK": 1.0 / 7.80,
-              "CN": 1.0 / 7.20
-          }
-
-          # Verify actual HK board lots with HKEX / your broker.
-          # None means the stock will not enter portfolio simulation.
-          HK_LOT_SIZE = {
-              "02618.HK": None,
-              "09961.HK": None,
-              "02041.HK": None,
-              "06106.HK": None,
-              "02249.HK": None,
-              "09615.HK": None,
-              "00522.HK": None,
-              "03223.HK": None,
-              "09988.HK": None,
-              "02667.HK": None,
-              "09976.HK": None,
-              "00981.HK": None,
-              "06915.HK": None
-          }
-
-          CN_LOT_SIZE = 100
-
           TICKERS = """
           UNH,GOOG,MCD,COHR,ASTH,HRL,MIRM,NVO,POET,CVS,VSH,IREN,FN,AAPL,AEHR,
           RKLB,MSTR,BAC,EVAX,OMDA,NOK,ONDS,CRDO,RMBS,CMPX,ACMR,GRCE,SOUN,XE,OKLO,
           QQQ,VOO,VPU,RKLX,POEL,AGLT,STX,TER,TEVA,WDNA,ANT,BE,MRNA,MO,MU,SNOW,CRM,
-          META,AVGO,MSFT,LLY,TSLA,WMT,V,JPM,XOM,JNJ,CSCO,
-          02618.HK,09961.HK,02041.HK,06106.HK,02249.HK,09615.HK,00522.HK,
-          03223.HK,09988.HK,02667.HK,09976.HK,00981.HK,06915.HK,
-          301583.SZ,600704.SS,688249.SS,300223.SZ,301308.SZ,002049.SZ,688981.SS
+          META,AVGO,MSFT,LLY,TSLA,WMT,V,JPM,XOM,JNJ,CSCO
           """
 
           SYMBOLS = list(dict.fromkeys(
@@ -131,11 +100,7 @@ jobs:
               if x.strip()
           ))
 
-          PROXY = {
-              "US": "SPY",
-              "HK": "2800.HK",
-              "CN": "510300.SS"
-          }
+          PROXY_SYMBOL = "SPY"
 
           LEVERAGED = {"RKLX", "POEL"}
 
@@ -147,21 +112,8 @@ jobs:
           ETF = {"QQQ", "VOO", "VPU", "RKLX", "POEL"}
 
           # ============================================================
-          # 2. MARKET / SYMBOL HELPERS
+          # 2. DATA HELPERS
           # ============================================================
-
-          def market(symbol):
-              if symbol.endswith(".HK"):
-                  return "HK"
-              if symbol.endswith((".SS", ".SH", ".SZ")):
-                  return "CN"
-              return "US"
-
-          def yahoo_symbol(symbol):
-              if symbol.endswith(".HK"):
-                  code = symbol.split(".")[0]
-                  return f"{int(code):04d}.HK"
-              return symbol
 
           def normalize_history(df):
               if df is None or df.empty:
@@ -198,11 +150,10 @@ jobs:
 
           def fetch_history(symbol, start, end, retries=3):
               last_error = None
-              yf_symbol = yahoo_symbol(symbol)
 
               for attempt in range(retries):
                   try:
-                      df = yf.Ticker(yf_symbol).history(
+                      df = yf.Ticker(symbol).history(
                           start=start.strftime("%Y-%m-%d"),
                           end=end.strftime("%Y-%m-%d"),
                           interval="1d",
@@ -217,7 +168,7 @@ jobs:
                       last_error = exc
                       print(
                           f"Primary download attempt {attempt + 1}/{retries} "
-                          f"failed for {symbol} ({yf_symbol}): {exc}",
+                          f"failed for {symbol}: {exc}",
                           flush=True
                       )
                       time.sleep(1.5 * (attempt + 1) + random.random())
@@ -225,7 +176,7 @@ jobs:
               for attempt in range(retries):
                   try:
                       df = yf.download(
-                          yf_symbol,
+                          symbol,
                           start=start.strftime("%Y-%m-%d"),
                           end=end.strftime("%Y-%m-%d"),
                           interval="1d",
@@ -242,14 +193,12 @@ jobs:
                       last_error = exc
                       print(
                           f"Fallback attempt {attempt + 1}/{retries} "
-                          f"failed for {symbol} ({yf_symbol}): {exc}",
+                          f"failed for {symbol}: {exc}",
                           flush=True
                       )
                       time.sleep(2.0 * (attempt + 1) + random.random())
 
-              raise RuntimeError(
-                  f"Failed {symbol}; Yahoo symbol={yf_symbol}; last error={last_error}"
-              )
+              raise RuntimeError(f"Failed {symbol}; last error={last_error}")
 
           # ============================================================
           # 4. TECHNICAL INDICATORS
@@ -333,12 +282,11 @@ jobs:
           # 5. SIGNAL CLASSIFICATION
           # ============================================================
 
-          def classify_signals(symbol, z, regime, vix):
-              g = market(symbol)
+          def classify_signals(symbol, z, regime_state, vix):
               price = float(z["close"])
 
-              panic = g == "US" and pd.notna(vix) and float(vix) >= 30
-              risk_off = regime.get(g, "UNKNOWN") == "RISK_OFF"
+              panic = pd.notna(vix) and float(vix) >= 30
+              risk_off = regime_state == "RISK_OFF"
               defensive = symbol in DEFENSIVE
 
               trend_ok = bool(z["ma50_up"]) and price >= float(z["ma200"])
@@ -388,25 +336,22 @@ jobs:
               return None
 
           # ============================================================
-          # 6. MARKET REGIMES
+          # 6. MARKET REGIME (US SPY)
           # ============================================================
 
-          def make_regimes(proxy_data):
-              regimes = {}
-              for g, df in proxy_data.items():
-                  x = indicators(df)
-                  ma50 = x["ma50"]
-                  up = (x["close"] > ma50) & (ma50 > ma50.shift(5))
-                  down = (x["close"] < ma50) & (ma50 < ma50.shift(5))
-                  state = pd.Series("MIXED", index=x.index)
-                  state.loc[up] = "UPTREND"
-                  state.loc[down] = "RISK_OFF"
-                  regimes[g] = state
-              return regimes
+          def make_regime(proxy_df):
+              x = indicators(proxy_df)
+              ma50 = x["ma50"]
+              up = (x["close"] > ma50) & (ma50 > ma50.shift(5))
+              down = (x["close"] < ma50) & (ma50 < ma50.shift(5))
+              state = pd.Series("MIXED", index=x.index)
+              state.loc[up] = "UPTREND"
+              state.loc[down] = "RISK_OFF"
+              return state
 
           def main():
               print(
-                  f"Downloading {len(SYMBOLS)} tickers "
+                  f"Downloading {len(SYMBOLS)} US tickers "
                   f"from {START.date()} to {END_INPUT.date()}...",
                   flush=True
               )
@@ -421,15 +366,9 @@ jobs:
                       raw = fetch_history(symbol, DOWNLOAD_START, END)
                       if len(raw) < 220:
                           message = f"INSUFFICIENT_HISTORY: {len(raw)} rows; need 220+"
-                          errors.append({
-                              "ticker": symbol,
-                              "yahoo_symbol": yahoo_symbol(symbol),
-                              "error": message
-                          })
+                          errors.append({"ticker": symbol, "error": message})
                           download_status.append({
                               "ticker": symbol,
-                              "yahoo_symbol": yahoo_symbol(symbol),
-                              "market": market(symbol),
                               "status": "SKIPPED",
                               "rows": len(raw),
                               "reason": message
@@ -440,8 +379,6 @@ jobs:
                       data[symbol] = indicators(raw)
                       download_status.append({
                           "ticker": symbol,
-                          "yahoo_symbol": yahoo_symbol(symbol),
-                          "market": market(symbol),
                           "status": "OK",
                           "rows": len(raw),
                           "reason": ""
@@ -450,15 +387,9 @@ jobs:
 
                   except Exception as exc:
                       message = f"{type(exc).__name__}: {exc}"
-                      errors.append({
-                          "ticker": symbol,
-                          "yahoo_symbol": yahoo_symbol(symbol),
-                          "error": message
-                      })
+                      errors.append({"ticker": symbol, "error": message})
                       download_status.append({
                           "ticker": symbol,
-                          "yahoo_symbol": yahoo_symbol(symbol),
-                          "market": market(symbol),
                           "status": "FAILED",
                           "rows": 0,
                           "reason": message
@@ -469,17 +400,14 @@ jobs:
 
               pd.DataFrame(download_status).to_csv(OUT / "download_status.csv", index=False)
 
-              # Proxies
-              proxy_data = {}
-              for g, proxy in PROXY.items():
-                  try:
-                      proxy_data[g] = fetch_history(proxy, DOWNLOAD_START, END)
-                      print(f"Proxy OK: {g} / {proxy} ({len(proxy_data[g])} bars)", flush=True)
-                  except Exception as exc:
-                      errors.append({"ticker": f"PROXY:{proxy}", "error": str(exc)})
-                      print(f"WARNING: proxy unavailable {g}/{proxy}: {exc}", flush=True)
-
-              regimes = make_regimes(proxy_data)
+              # US Proxy
+              try:
+                  proxy_df = fetch_history(PROXY_SYMBOL, DOWNLOAD_START, END)
+                  regime = make_regime(proxy_df)
+                  print(f"Proxy OK: US / {PROXY_SYMBOL} ({len(proxy_df)} bars)", flush=True)
+              except Exception as exc:
+                  errors.append({"ticker": f"PROXY:{PROXY_SYMBOL}", "error": str(exc)})
+                  raise RuntimeError(f"US proxy {PROXY_SYMBOL} unavailable: {exc}")
 
               # VIX
               try:
@@ -499,12 +427,6 @@ jobs:
               ]
 
               for symbol, x in data.items():
-                  g = market(symbol)
-                  regime = regimes.get(g)
-                  if regime is None:
-                      print(f"Skipping signals for {symbol}: {g} proxy unavailable", flush=True)
-                      continue
-
                   dates = x.index[(x.index >= START) & (x.index < END)]
                   for date in dates:
                       prior_regime = regime.loc[regime.index <= date]
@@ -519,15 +441,14 @@ jobs:
                       if any(pd.isna(row[k]) for k in required_cols):
                           continue
 
-                      adv_usd = float(row["adv20"]) * FX_TO_USD[g]
+                      adv_usd = float(row["adv20"])
                       if not np.isfinite(adv_usd) or adv_usd < MIN_ADV_USD:
                           continue
 
-                      sig = classify_signals(symbol, row, {g: state}, vix_value)
+                      sig = classify_signals(symbol, row, state, vix_value)
                       if sig:
                           signal_rows.append({
                               "ticker": symbol,
-                              "market": g,
                               "date": date,
                               "signal": sig[0],
                               "close": float(row["close"]),
@@ -571,7 +492,6 @@ jobs:
 
                       accuracy_rows.append({
                           "ticker": symbol,
-                          "market": sig["market"],
                           "signal_date": signal_date,
                           "entry_date": entry_date,
                           "signal": sig["signal"],
@@ -587,10 +507,9 @@ jobs:
               accuracy = pd.DataFrame(accuracy_rows)
               accuracy.to_csv(OUT / "signal_accuracy.csv", index=False)
 
-              # Portfolio simulation
+              # Portfolio simulation (USD)
               trades = []
               equity_rows = []
-              missing_hk_lots = set()
 
               cash = INITIAL_CAPITAL
               open_positions = []
@@ -601,29 +520,13 @@ jobs:
                   for _, r in signals.sort_values(["date", "ticker"]).iterrows():
                       signal_map[(r["ticker"], r["date"])] = r
 
-              def lot_size_for(symbol, market_code):
-                  if market_code == "HK":
-                      lot = HK_LOT_SIZE.get(symbol)
-                      if lot is None:
-                          return None
-                      lot = int(lot)
-                      return lot if lot > 0 else None
-                  if market_code == "CN":
-                      return CN_LOT_SIZE
-                  return 1
-
-              def round_down_to_lot(shares, lot):
-                  if shares <= 0 or lot <= 0:
-                      return 0
-                  return int(shares // lot) * lot
-
               def position_market_value_usd(pos, date):
                   x = data[pos["ticker"]]
                   available = x.loc[x.index <= date]
                   if available.empty:
                       return 0.0
                   last_close = float(available.iloc[-1]["close"])
-                  return last_close * pos["shares"] * pos["fx"]
+                  return last_close * pos["shares"]
 
               for date in all_dates:
                   still_open = []
@@ -656,10 +559,8 @@ jobs:
                           continue
 
                       exit_price *= (1 - SLIPPAGE_BPS / 10000)
-                      gross_local = (exit_price - pos["entry"]) * pos["shares"]
-                      fees_local = (pos["entry"] * pos["shares"] + exit_price * pos["shares"]) * COST_BPS / 10000
-                      gross_usd = gross_local * pos["fx"]
-                      fees_usd = fees_local * pos["fx"]
+                      gross_usd = (exit_price - pos["entry"]) * pos["shares"]
+                      fees_usd = (pos["entry"] * pos["shares"] + exit_price * pos["shares"]) * COST_BPS / 10000
                       pnl_usd = gross_usd - fees_usd
 
                       cash += pos["notional_usd"] + pnl_usd
@@ -668,8 +569,6 @@ jobs:
                           "exit_date": date,
                           "exit_price": exit_price,
                           "exit_reason": reason,
-                          "gross_pnl_local": gross_local,
-                          "fees_local": fees_local,
                           "gross_pnl_usd": gross_usd,
                           "fees_usd": fees_usd,
                           "net_pnl": pnl_usd,
@@ -722,45 +621,30 @@ jobs:
                           continue
 
                       entry = entry_raw * (1 + SLIPPAGE_BPS / 10000)
-                      g = sig["market"]
-                      fx = FX_TO_USD[g]
                       regime_mult = float(sig["qty_factor"])
-                      if not np.isfinite(fx) or fx <= 0:
-                          continue
 
-                      risk_cash_local = ORDER_BUDGET * RISK_PCT * regime_mult / fx
-                      risk_shares = int(risk_cash_local // (STOP_ATR * atr))
-                      budget_local = ORDER_BUDGET * regime_mult / fx
+                      risk_cash = ORDER_BUDGET * RISK_PCT * regime_mult
+                      risk_shares = int(risk_cash // (STOP_ATR * atr))
+                      budget_shares = int((ORDER_BUDGET * regime_mult) // entry)
 
-                      lot = lot_size_for(symbol, g)
-                      if lot is None:
-                          if g == "HK":
-                              missing_hk_lots.add(symbol)
-                          continue
-
-                      budget_shares = round_down_to_lot(int(budget_local // entry), lot)
-                      shares = round_down_to_lot(min(risk_shares, budget_shares), lot)
+                      shares = min(risk_shares, budget_shares)
                       if symbol in LEVERAGED:
-                          shares = round_down_to_lot(int(shares * 0.5), lot)
+                          shares = int(shares * 0.5)
                       if shares <= 0:
                           continue
 
-                      notional_local = shares * entry
-                      notional_usd = notional_local * fx
+                      notional_usd = shares * entry
                       if not np.isfinite(notional_usd) or notional_usd <= 0 or notional_usd > cash:
                           continue
 
                       cash -= notional_usd
                       open_positions.append({
                           "ticker": symbol,
-                          "market": g,
                           "signal": sig["signal"],
                           "signal_date": signal_date,
                           "entry_date": date,
                           "entry": entry,
                           "shares": shares,
-                          "fx": fx,
-                          "notional_local": notional_local,
                           "notional_usd": notional_usd,
                           "stop": entry - STOP_ATR * atr,
                           "target": entry + TARGET_ATR * atr,
@@ -778,10 +662,8 @@ jobs:
                   last_date = available.index[-1]
                   last_close = float(available.iloc[-1]["close"])
                   exit_price = last_close * (1 - SLIPPAGE_BPS / 10000)
-                  gross_local = (exit_price - pos["entry"]) * pos["shares"]
-                  fees_local = (pos["entry"] * pos["shares"] + exit_price * pos["shares"]) * COST_BPS / 10000
-                  gross_usd = gross_local * pos["fx"]
-                  fees_usd = fees_local * pos["fx"]
+                  gross_usd = (exit_price - pos["entry"]) * pos["shares"]
+                  fees_usd = (pos["entry"] * pos["shares"] + exit_price * pos["shares"]) * COST_BPS / 10000
                   pnl_usd = gross_usd - fees_usd
 
                   cash += pos["notional_usd"] + pnl_usd
@@ -790,8 +672,6 @@ jobs:
                       "exit_date": last_date,
                       "exit_price": exit_price,
                       "exit_reason": "END_OF_TEST",
-                      "gross_pnl_local": gross_local,
-                      "fees_local": fees_local,
                       "gross_pnl_usd": gross_usd,
                       "fees_usd": fees_usd,
                       "net_pnl": pnl_usd,
@@ -832,15 +712,8 @@ jobs:
                       "net_pnl_usd": group["net_pnl"].sum()
                   })
 
-              if not trade_df.empty:
-                  by_signal = trade_df.groupby("signal").apply(summarize).reset_index()
-                  by_market = trade_df.groupby("market").apply(summarize).reset_index()
-              else:
-                  by_signal = pd.DataFrame()
-                  by_market = pd.DataFrame()
-
+              by_signal = trade_df.groupby("signal").apply(summarize).reset_index() if not trade_df.empty else pd.DataFrame()
               by_signal.to_csv(OUT / "strategy_by_signal.csv", index=False)
-              by_market.to_csv(OUT / "strategy_by_market.csv", index=False)
 
               if not accuracy.empty:
                   accuracy_summary = (
@@ -880,12 +753,6 @@ jobs:
               errors_df = pd.DataFrame(errors)
               errors_df.to_csv(OUT / "data_errors.csv", index=False)
 
-              hk_lot_df = pd.DataFrame([
-                  {"ticker": symbol, "reason": "HK board lot not configured"}
-                  for symbol in sorted(missing_hk_lots)
-              ])
-              hk_lot_df.to_csv(OUT / "hk_lot_configuration_needed.csv", index=False)
-
               total_return = (equity["equity"].iloc[-1] / INITIAL_CAPITAL - 1) * 100 if not equity.empty else np.nan
               max_dd = equity["drawdown_pct"].min() if not equity.empty else np.nan
 
@@ -909,6 +776,7 @@ jobs:
                   "start_date": str(START.date()),
                   "end_date_inclusive": str(END_INPUT.date()),
                   "initial_capital_usd": INITIAL_CAPITAL,
+                  "order_budget_usd": ORDER_BUDGET,
                   "final_equity_usd": float(equity["equity"].iloc[-1]) if not equity.empty else np.nan,
                   "total_return_pct": total_return,
                   "annualized_return_pct": annualized_return,
@@ -918,7 +786,6 @@ jobs:
                   "win_rate_pct": float((trade_df["net_pnl"] > 0).mean() * 100) if not trade_df.empty else np.nan,
                   "total_net_pnl_usd": float(trade_df["net_pnl"].sum()) if not trade_df.empty else 0.0,
                   "total_fees_usd": float(trade_df["fees_usd"].sum()) if not trade_df.empty else 0.0,
-                  "missing_hk_lot_symbols": ";".join(sorted(missing_hk_lots)),
                   "data_error_count": len(errors),
                   "successful_tickers": sum(1 for x in download_status if x["status"] == "OK"),
                   "failed_or_skipped_tickers": sum(1 for x in download_status if x["status"] != "OK")
@@ -930,7 +797,7 @@ jobs:
                   plt.figure(figsize=(11, 5))
                   plt.plot(equity["date"], equity["equity"], label="Strategy equity")
                   plt.axhline(INITIAL_CAPITAL, linestyle="--", label="Initial capital")
-                  plt.title("Swing Strategy Backtest Equity Curve")
+                  plt.title("Swing Strategy Backtest Equity Curve (US Only)")
                   plt.xlabel("Date")
                   plt.ylabel("Equity (USD)")
                   plt.legend()
@@ -966,15 +833,16 @@ jobs:
               </style>
               </head>
               <body>
-              <h1>Historical Swing Strategy Backtest V3</h1>
+              <h1>Historical Swing Strategy Backtest V3 (US Only)</h1>
               <p>Period: {START.date()} to {END_INPUT.date()} (inclusive)</p>
               <div class="warn">
-              Research warning: Yahoo Finance historical data, static approximate FX rates,
-              simplified transaction costs and daily OHLC execution assumptions are used.
+              Research warning: Yahoo Finance historical data, simplified transaction costs
+              and daily OHLC execution assumptions are used.
               </div>
               <h2>Portfolio simulation</h2>
               <p>
               Initial capital: ${INITIAL_CAPITAL:,.2f}<br>
+              Order budget: ${ORDER_BUDGET:,.2f}<br>
               Final equity: {final_equity}<br>
               Total return: {total_return_text}<br>
               Annualized return: {annualized_text}<br>
@@ -988,14 +856,10 @@ jobs:
               {accuracy_summary.to_html(index=False) if not accuracy_summary.empty else '<p>No signals.</p>'}
               <h2>Strategy by signal</h2>
               {by_signal.to_html(index=False) if not by_signal.empty else '<p>No closed trades.</p>'}
-              <h2>Strategy by market</h2>
-              {by_market.to_html(index=False) if not by_market.empty else '<p>No closed trades.</p>'}
               <h2>Benchmarks</h2>
               {benchmark_df.to_html(index=False) if not benchmark_df.empty else '<p>No benchmark data.</p>'}
               <h2>Summary</h2>
               {summary_df.to_html(index=False)}
-              <h2>HK lot configuration required</h2>
-              {hk_lot_df.to_html(index=False) if not hk_lot_df.empty else '<p>None.</p>'}
               <h2>Data errors</h2>
               {errors_df.to_html(index=False) if not errors_df.empty else '<p>None.</p>'}
               </body>
@@ -1004,18 +868,19 @@ jobs:
               (OUT / "backtest_report.html").write_text(report, encoding="utf-8")
 
               print("\n" + "=" * 60, flush=True)
-              print("BACKTEST V3 COMPLETE", flush=True)
+              print("BACKTEST V3 (US ONLY) COMPLETE", flush=True)
               print(f"Period: {START.date()} to {END_INPUT.date()}", flush=True)
               print(f"Universe: {len(SYMBOLS)}", flush=True)
               print(f"Downloaded: {len(data)}", flush=True)
               print(f"Signals: {len(signals)}", flush=True)
               print(f"Accuracy observations: {len(accuracy)}", flush=True)
               print(f"Closed trades: {len(trade_df)}", flush=True)
+              print(f"Initial capital: ${INITIAL_CAPITAL:,.2f}", flush=True)
+              print(f"Order budget: ${ORDER_BUDGET:,.2f}", flush=True)
               print(f"Final equity: {final_equity}", flush=True)
               print(f"Total return: {total_return_text}", flush=True)
               print(f"Max drawdown: {max_dd_text}", flush=True)
               print(f"Data errors: {len(errors)}", flush=True)
-              print(f"Missing HK lot configurations: {len(missing_hk_lots)}", flush=True)
               print("Output files:", flush=True)
               for file in sorted(OUT.iterdir()):
                   print(f" - {file.name}", flush=True)
@@ -1033,18 +898,27 @@ jobs:
         if: always()
         run: |
           if [ -f backtest_results/summary.csv ]; then
-            echo "### Backtest V3 Summary" >> "$GITHUB_STEP_SUMMARY"
-            python - <<'PY'
+            {
+              echo "### Backtest V3 Summary (US Only)"
+              python - <<'PY'
           import pandas as pd
           df = pd.read_csv("backtest_results/summary.csv")
-          print(df.to_markdown(index=False))
+          if df.empty:
+              print("No summary rows.")
+          else:
+              row = df.iloc[0]
+              print("| Metric | Value |")
+              print("| --- | --- |")
+              for k, v in row.items():
+                  print(f"| {k} | {v} |")
           PY
-          fi >> "$GITHUB_STEP_SUMMARY"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload backtest results
         uses: actions/upload-artifact@v4
         with:
-          name: swing-backtest-v3-results
+          name: swing-backtest-v3-us-results
           path: backtest_results/
           if-no-files-found: warn
           retention-days: 90
