@@ -1,4 +1,4 @@
-name: Swing Strategy Historical Backtest V6 (Moomoo US Right-Side)
+name: Swing Strategy Historical Backtest V7 (Moomoo US Balanced)
 
 on:
   workflow_dispatch:
@@ -60,7 +60,7 @@ jobs:
           warnings.filterwarnings("ignore")
 
           # ============================================================
-          # 1. CONFIGURATION (MOOMOO US, V6 RIGHT-SIDE + BREAKEVEN)
+          # 1. CONFIGURATION (MOOMOO US, V7 BALANCED RIGHT-SIDE)
           # ============================================================
 
           OUT = Path("backtest_results")
@@ -81,19 +81,19 @@ jobs:
           FEE_PER_SIDE_USD = 1.5
           SLIPPAGE_BPS = 10.0
 
-          # Initial hard stop, breakeven move, and trailing stop
+          # No breakeven stop (avoids slippage whip-outs); trailing stop only
           STOP_ATR = 2.5
-          BREAKEVEN_ACTIVATE_ATR = 1.5
           TRAIL_ACTIVATE_ATR = 2.0
           TRAIL_ATR = 2.5
 
-          # Right-side entry filters
-          STRICT_UPTREND_ONLY = True
+          # Allow MIXED at reduced sizing; block RISK_OFF new entries
+          STRICT_UPTREND_ONLY = False
           MAX_ATR_PCT_NON_DEFENSIVE = 6.5
           ENABLE_OVERSOLD_REVERSAL = False
           MIN_ADV_USD = 2_000_000
           BREAKOUT_MIN_ADV_USD = 5_000_000
           BREAKOUT_MIN_RVOL = 1.2
+          PULLBACK_MIN_RVOL = 1.0
           HIGH_VOL_QTY_MULT = 0.5
           MAX_OPEN_POSITIONS = 10
 
@@ -296,7 +296,7 @@ jobs:
               return out
 
           # ============================================================
-          # 5. BUY / SELL SIGNAL CLASSIFICATION (RIGHT-SIDE ENHANCED)
+          # 5. BUY / SELL SIGNAL CLASSIFICATION (V7 BALANCED)
           # ============================================================
 
           def classify_buy_signal(symbol, z, regime_state, vix):
@@ -306,6 +306,8 @@ jobs:
               risk_off = regime_state == "RISK_OFF"
               defensive = symbol in DEFENSIVE
 
+              if risk_off:
+                  return None
               if STRICT_UPTREND_ONLY and regime_state != "UPTREND":
                   return None
 
@@ -315,30 +317,15 @@ jobs:
               trend_ok = bool(z["ma50_up"]) and price >= float(z["ma200"])
               di_up = float(z["pdi"]) > float(z["mdi"])
 
-              qty_factor = (
-                  0.0 if panic and not defensive
-                  else 0.25 if panic and defensive
-                  else 0.25 if risk_off and not defensive
-                  else 0.5 if risk_off
-                  else 1.0
-              )
-              if qty_factor <= 0 or (panic and defensive):
+              if panic and defensive:
+                  return None
+              if panic and not defensive:
                   return None
 
-              # Right-side pullback confirmation
-              if (
-                  -1.5 <= float(z["ma50dist"]) <= 2.5
-                  and bool(z["ma20_gt_50"])
-                  and trend_ok
-                  and di_up
-                  and 42 <= float(z["rsi"]) <= 62
-                  and float(z["rsi"]) > float(z["rsi_prev"])
-                  and bool(z["bull"])
-                  and float(z["close_pos"]) >= 0.55
-              ):
-                  return ("PULLBACK BUY", STOP_ATR, qty_factor)
+              regime_mult = 1.0 if regime_state == "UPTREND" else 0.5
+              qty_factor = regime_mult * (0.5 if defensive else 1.0)
 
-              # Right-side strong-close breakout confirmation
+              # Breakout prioritized for stronger expectancy
               if (
                   adv_usd >= BREAKOUT_MIN_ADV_USD
                   and price > float(z["ma50"])
@@ -351,6 +338,20 @@ jobs:
                   and di_up
               ):
                   return ("BREAKOUT WATCH", STOP_ATR, qty_factor)
+
+              # Tightened pullback confirmation
+              if (
+                  -1.5 <= float(z["ma50dist"]) <= 2.0
+                  and bool(z["ma20_gt_50"])
+                  and trend_ok
+                  and di_up
+                  and float(z["rvol"]) >= PULLBACK_MIN_RVOL
+                  and 44 <= float(z["rsi"]) <= 62
+                  and float(z["rsi"]) > float(z["rsi_prev"])
+                  and bool(z["bull"])
+                  and float(z["close_pos"]) >= 0.55
+              ):
+                  return ("PULLBACK BUY", STOP_ATR, qty_factor)
 
               if (
                   ENABLE_OVERSOLD_REVERSAL
@@ -571,16 +572,6 @@ jobs:
                       if bar_high > pos["highest_price"]:
                           pos["highest_price"] = bar_high
 
-                      # 1) Breakeven stop activation (+1.5 ATR, includes round-trip fee buffer)
-                      breakeven_trigger = pos["entry"] + BREAKEVEN_ACTIVATE_ATR * pos["atr_signal"]
-                      fee_buffer = (pos["entry_fee_usd"] + FEE_PER_SIDE_USD) / max(pos["shares"], 1)
-                      if (not pos["breakeven_active"]) and (pos["highest_price"] >= breakeven_trigger):
-                          be_stop = pos["entry"] + fee_buffer
-                          if be_stop > pos["stop"]:
-                              pos["stop"] = be_stop
-                          pos["breakeven_active"] = True
-
-                      # 2) Trailing stop activation (+2.0 ATR, trail 2.5 ATR below peak)
                       if (not pos["trailing_active"]) and (
                           pos["highest_price"] >= pos["entry"] + TRAIL_ACTIVATE_ATR * pos["atr_signal"]
                       ):
@@ -604,12 +595,7 @@ jobs:
                       reason = None
                       if stop_hit:
                           exit_price = pos["stop"]
-                          if pos["trailing_active"]:
-                              reason = "TRAILING_STOP"
-                          elif pos["breakeven_active"]:
-                              reason = "BREAKEVEN_STOP"
-                          else:
-                              reason = "STOP"
+                          reason = "TRAILING_STOP" if pos["trailing_active"] else "STOP"
                       elif sell_sig:
                           exit_price = bar_close
                           reason = "SELL_SIGNAL"
@@ -664,8 +650,8 @@ jobs:
                           continue
                       sig = signal_map[key]
                       signal_rank = {
-                          "PULLBACK BUY": 0,
-                          "BREAKOUT WATCH": 1,
+                          "BREAKOUT WATCH": 0,
+                          "PULLBACK BUY": 1,
                           "OVERSOLD REVERSAL WATCH": 2
                       }.get(sig["signal"], 9)
                       candidates.append((signal_rank, -float(sig["adv_usd"]), symbol, x, signal_date, sig))
@@ -718,7 +704,6 @@ jobs:
                           "entry_fee_usd": FEE_PER_SIDE_USD,
                           "stop": entry - STOP_ATR * atr,
                           "highest_price": entry,
-                          "breakeven_active": False,
                           "trailing_active": False,
                           "atr_signal": atr,
                           "days": 0,
@@ -890,7 +875,6 @@ jobs:
                   "order_budget_pct": ORDER_BUDGET_PCT,
                   "fee_per_side_usd": FEE_PER_SIDE_USD,
                   "stop_atr": STOP_ATR,
-                  "breakeven_activate_atr": BREAKEVEN_ACTIVATE_ATR,
                   "trail_activate_atr": TRAIL_ACTIVATE_ATR,
                   "trail_atr": TRAIL_ATR,
                   "strict_uptrend_only": STRICT_UPTREND_ONLY,
@@ -922,7 +906,7 @@ jobs:
                   plt.figure(figsize=(11, 5))
                   plt.plot(equity["date"], equity["equity"], label="Strategy equity")
                   plt.axhline(INITIAL_CAPITAL, linestyle="--", label="Initial capital")
-                  plt.title("Swing Strategy Backtest Equity Curve V6 (Moomoo US Right-Side)")
+                  plt.title("Swing Strategy Backtest Equity Curve V7 (Moomoo US Balanced)")
                   plt.xlabel("Date")
                   plt.ylabel("Equity (USD)")
                   plt.legend()
@@ -939,7 +923,7 @@ jobs:
                   plt.savefig(OUT / "drawdown.png", dpi=140)
                   plt.close()
 
-              print("BACKTEST V6 (MOOMOO US RIGHT-SIDE) COMPLETE", flush=True)
+              print("BACKTEST V7 (MOOMOO US BALANCED) COMPLETE", flush=True)
 
           try:
               main()
@@ -954,7 +938,7 @@ jobs:
         run: |
           if [ -f backtest_results/summary.csv ]; then
             {
-              echo "### Backtest V6 Summary (Moomoo US Right-Side)"
+              echo "### Backtest V7 Summary (Moomoo US Balanced)"
               python - <<'PY'
           import pandas as pd
           df = pd.read_csv("backtest_results/summary.csv")
@@ -973,7 +957,7 @@ jobs:
       - name: Upload backtest results
         uses: actions/upload-artifact@v4
         with:
-          name: swing-backtest-v6-moomoo-results
+          name: swing-backtest-v7-moomoo-results
           path: backtest_results/
           if-no-files-found: warn
           retention-days: 90
