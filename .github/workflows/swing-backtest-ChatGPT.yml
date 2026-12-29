@@ -1,4 +1,4 @@
-name: Swing Strategy Historical Backtest V8.3 (Moomoo US Concentrated 60/100)
+name: Swing Strategy Historical Backtest V9 (Moomoo US Trend-Hold)
 
 on:
   workflow_dispatch:
@@ -60,7 +60,7 @@ jobs:
           warnings.filterwarnings("ignore")
 
           # ============================================================
-          # 1. CONFIGURATION (MOOMOO US, V8.3 CONCENTRATED 60% / 100%)
+          # 1. CONFIGURATION (MOOMOO US, V9 TREND-HOLD)
           # ============================================================
 
           OUT = Path("backtest_results")
@@ -74,61 +74,49 @@ jobs:
               raise ValueError("START_DATE must be earlier than END_DATE")
 
           INITIAL_CAPITAL = 50000.0
-          ORDER_BUDGET_PCT = 0.25          # Standard signal initial budget
-          STRONG_INITIAL_BUDGET_PCT = 0.60 # Strong signal / GAP_UP_PULLBACK initial budget
-          MAX_SYMBOL_BUDGET_PCT = 1.00     # Up to 100% single-stock allocation
-          DISABLE_POSITION_CAPS = True     # Ignore RISK_PCT / HIGH_VOL / LEVERAGED caps
+          ORDER_BUDGET_PCT = 0.20          # Base entry budget (20%)
+          MAX_SYMBOL_BUDGET_PCT = 0.50     # Max total budget per symbol (50%)
+          RISK_PCT = 0.02
 
-          # Moomoo per-order fixed fee (USD): ~1-2 USD per side (buy & sell)
+          # Moomoo per-order fixed fee (USD): ~1.5 USD per side
           FEE_PER_SIDE_USD = 1.5
           SLIPPAGE_BPS = 10.0
 
-          # Stop & Trailing parameters
+          # Wide stop to avoid whip-outs; hold until MA50 trend reversal
           STOP_ATR = 2.5
-          TRAIL_ACTIVATE_ATR = 2.0
-          TRAIL_ATR = 2.5
           RECALC_STOP_ON_PYRAMID = True    # Recalculate stop using new avg entry & ATR after pyramid
-          LOCK_STOP_AFTER_TP1 = True       # Move stop to breakeven (+fees & slippage buffer) after TP1
+          ENABLE_TRAILING_STOP = False     # Disabled in Trend-Hold V9
+          ENABLE_SCALE_OUT = False         # Disabled: no short-term TP1/TP2 take-profit
 
           # Gap-up + high volume pullback event (1-2 days after earnings/catalyst)
           ENABLE_GAP_UP_PULLBACK = True
           GAP_UP_MIN_PCT = 10.0
           GAP_UP_MIN_RVOL = 2.0
 
-          # Pyramiding (strong-signal / gap-up pullback, capped at 100% budget)
+          # Pyramiding (strong-signal / gap-up pullback, capped at 50% budget)
           ENABLE_PYRAMIDING = True
           PYRAMID_MIN_PROFIT_ATR = 1.5
-          PYRAMID_STEP_BUDGET_PCT = 0.40   # Add remaining 40% to reach up to 100%
+          PYRAMID_STEP_BUDGET_PCT = 0.15
           PYRAMID_MIN_DAYS_GAP = 1
-          PYRAMID_MAX_ADDS = 2             # Max 3 tranches total (1 entry + up to 2 adds)
-          STRONG_BREAKOUT_RVOL = 1.8
-          STRONG_BREAKOUT_CLOSE_POS = 0.72
-          STRONG_PULLBACK_RVOL = 1.3
-          STRONG_PULLBACK_RSI_MIN = 50.0
+          PYRAMID_MAX_ADDS = 2
 
-          # Staged entry & exit (disable initial half-split so strong signals go straight to 60%)
-          ENABLE_STAGED_ENTRY = False
-          SCALE_IN_TRANCHES = 1
-          ENABLE_SCALE_OUT = True
-          TP1_ATR = 2.5
-          TP1_SELL_FRAC = 0.35
-          TP2_ATR = 4.5
-          TP2_SELL_FRAC = 0.35
-
-          # Right-side filters (V8.2 baseline)
+          # Stricter buy filters (Trend-Hold V9)
           STRICT_UPTREND_ONLY = False
           MAX_ATR_PCT_NON_DEFENSIVE = 6.5
-          ENABLE_OVERSOLD_REVERSAL = False
-          MIN_ADV_USD = 2_000_000
-          BREAKOUT_MIN_ADV_USD = 5_000_000
-          BREAKOUT_MIN_RVOL = 1.2
-          PULLBACK_MIN_RVOL = 1.0
+          ENABLE_PULLBACK_BUY = False      # Disabled: focus on high-conviction setups only
+          MIN_ADV_USD = 5_000_000
+          BREAKOUT_MIN_ADV_USD = 10_000_000
+          BREAKOUT_MIN_RVOL = 1.5
+          BREAKOUT_MIN_ADX = 25.0
+          BREAKOUT_MIN_CLOSE_POS = 0.70
+          HIGH_VOL_QTY_MULT = 0.5
           MAX_OPEN_POSITIONS = 10
 
+          # Excluded QQQ / VOO from swing pool (kept as benchmark only)
           TICKERS = """
           UNH,GOOG,MCD,COHR,ASTH,HRL,MIRM,NVO,POET,CVS,VSH,IREN,FN,AAPL,AEHR,
           RKLB,MSTR,BAC,EVAX,OMDA,NOK,ONDS,CRDO,RMBS,CMPX,ACMR,GRCE,SOUN,XE,OKLO,
-          QQQ,VOO,VPU,RKLX,POEL,AGLT,STX,TER,TEVA,WDNA,ANT,BE,MRNA,MO,MU,SNOW,CRM,
+          VPU,RKLX,POEL,AGLT,STX,TER,TEVA,WDNA,ANT,BE,MRNA,MO,MU,SNOW,CRM,
           META,AVGO,MSFT,LLY,TSLA,WMT,V,JPM,XOM,JNJ,CSCO
           """
 
@@ -139,6 +127,11 @@ jobs:
           ))
 
           PROXY_SYMBOL = "SPY"
+          LEVERAGED = {"RKLX", "POEL"}
+          HIGH_VOL_CAP = {
+              "RKLX", "POEL", "MSTR", "TSLA", "SOUN", "IREN", "OKLO",
+              "AEHR", "RKLB", "BE", "MRNA", "ONDS", "EVAX"
+          }
           DEFENSIVE = {"JNJ", "UNH", "CVS", "HRL", "MCD", "WMT", "MO", "VPU", "XOM"}
 
           # ============================================================
@@ -148,30 +141,23 @@ jobs:
           def normalize_history(df):
               if df is None or df.empty:
                   raise ValueError("empty history")
-
               if isinstance(df.columns, pd.MultiIndex):
                   df.columns = df.columns.get_level_values(0)
-
               idx = pd.DatetimeIndex(df.index)
               if idx.tz is not None:
                   idx = idx.tz_localize(None)
-
               df.index = idx.normalize()
               df = df[~df.index.duplicated(keep="last")].sort_index()
               df.columns = [str(c).title() for c in df.columns]
-
               required = {"Open", "High", "Low", "Close", "Volume"}
               if not required.issubset(df.columns):
                   raise ValueError(f"missing OHLCV columns: {list(df.columns)}")
-
               df = df[["Open", "High", "Low", "Close", "Volume"]].apply(
                   pd.to_numeric, errors="coerce"
               )
               df = df.dropna(subset=["Open", "High", "Low", "Close"])
-
               if df.empty:
                   raise ValueError("no valid OHLC rows")
-
               return df
 
           # ============================================================
@@ -180,7 +166,6 @@ jobs:
 
           def fetch_history(symbol, start, end, retries=3):
               last_error = None
-
               for attempt in range(retries):
                   try:
                       df = yf.Ticker(symbol).history(
@@ -196,11 +181,7 @@ jobs:
                       return normalize_history(df)
                   except Exception as exc:
                       last_error = exc
-                      print(
-                          f"Primary download attempt {attempt + 1}/{retries} "
-                          f"failed for {symbol}: {exc}",
-                          flush=True
-                      )
+                      print(f"Primary attempt {attempt + 1}/{retries} failed for {symbol}: {exc}", flush=True)
                       time.sleep(1.5 * (attempt + 1) + random.random())
 
               for attempt in range(retries):
@@ -221,11 +202,7 @@ jobs:
                       return normalize_history(df)
                   except Exception as exc:
                       last_error = exc
-                      print(
-                          f"Fallback attempt {attempt + 1}/{retries} "
-                          f"failed for {symbol}: {exc}",
-                          flush=True
-                      )
+                      print(f"Fallback attempt {attempt + 1}/{retries} failed for {symbol}: {exc}", flush=True)
                       time.sleep(2.0 * (attempt + 1) + random.random())
 
               raise RuntimeError(f"Failed {symbol}; last error={last_error}")
@@ -238,15 +215,11 @@ jobs:
               return series.ewm(alpha=1 / n, adjust=False, min_periods=n).mean()
 
           def indicators(df):
-              c, h, l, o, v = (
-                  df[x].astype(float)
-                  for x in ["Close", "High", "Low", "Open", "Volume"]
-              )
+              c, h, l, o, v = (df[x].astype(float) for x in ["Close", "High", "Low", "Open", "Volume"])
 
               delta = c.diff()
               gain = wilder(delta.clip(lower=0))
               loss = wilder((-delta).clip(lower=0))
-
               rs = gain / loss.replace(0, np.nan)
               rsi = 100 - 100 / (1 + rs)
               rsi = rsi.mask((loss == 0) & (gain > 0), 100)
@@ -254,17 +227,13 @@ jobs:
               rsi = rsi.mask((gain == 0) & (loss == 0), 50)
 
               prev = c.shift(1)
-              tr = pd.concat(
-                  [h - l, (h - prev).abs(), (l - prev).abs()],
-                  axis=1
-              ).max(axis=1)
+              tr = pd.concat([h - l, (h - prev).abs(), (l - prev).abs()], axis=1).max(axis=1)
               atr = wilder(tr)
 
               up = h.diff()
               down = -l.diff()
               plus = pd.Series(np.where((up > down) & (up > 0), up, 0.0), index=df.index)
               minus = pd.Series(np.where((down > up) & (down > 0), down, 0.0), index=df.index)
-
               pdi = 100 * wilder(plus) / atr.replace(0, np.nan)
               mdi = 100 * wilder(minus) / atr.replace(0, np.nan)
               dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
@@ -273,11 +242,6 @@ jobs:
               ma20 = c.rolling(20).mean()
               ma50 = c.rolling(50).mean()
               ma200 = c.rolling(200).mean()
-
-              e12 = c.ewm(span=12, adjust=False).mean()
-              e26 = c.ewm(span=26, adjust=False).mean()
-              macd = e12 - e26
-              hist = macd - macd.ewm(span=9, adjust=False).mean()
 
               rvol = v / v.rolling(20).mean().shift(1).replace(0, np.nan)
               high20 = h.shift(1).rolling(20).max()
@@ -293,16 +257,8 @@ jobs:
                   & (rvol >= GAP_UP_MIN_RVOL)
                   & (c >= o)
               )
-              gap_pb_1 = (
-                  gap_up_event.shift(1, fill_value=False)
-                  & (l <= c.shift(1))
-                  & (c >= o.shift(1))
-              )
-              gap_pb_2 = (
-                  gap_up_event.shift(2, fill_value=False)
-                  & (l <= c.shift(2))
-                  & (c >= o.shift(2))
-              )
+              gap_pb_1 = gap_up_event.shift(1, fill_value=False) & (l <= c.shift(1)) & (c >= o.shift(1))
+              gap_pb_2 = gap_up_event.shift(2, fill_value=False) & (l <= c.shift(2)) & (c >= o.shift(2))
               gap_up_pullback = gap_pb_1 | gap_pb_2
 
               out = pd.DataFrame(index=df.index)
@@ -312,7 +268,6 @@ jobs:
               out["low"] = l
               out["prev_close"] = prev
               out["gap_pct"] = gap_pct
-              out["day_ret_pct"] = day_ret_pct
               out["rsi"] = rsi
               out["atr"] = atr
               out["atr_pct"] = atr_pct
@@ -325,48 +280,17 @@ jobs:
               out["ma200"] = ma200
               out["ma20_gt_50"] = ma20 > ma50
               out["ma50_up"] = ma50 > ma50.shift(5)
-              out["hist"] = hist
-              out["hist_prev"] = hist.shift(1)
-              out["rsi_prev"] = rsi.shift(1)
               out["rvol"] = rvol
               out["high20"] = high20
               out["close_pos"] = close_pos
               out["bull"] = (c > o) & (c >= c.shift(1))
-              out["ma50dist"] = (c / ma50 - 1) * 100
               out["adv20"] = (c * v).rolling(20).mean()
-              out["gap_up_event"] = gap_up_event
               out["gap_up_pullback"] = gap_up_pullback
-
               return out
 
           # ============================================================
-          # 5. BUY / STRONG-SIGNAL / SELL CLASSIFICATION
+          # 5. BUY / SELL CLASSIFICATION (V9 HIGH-THRESHOLD TREND-HOLD)
           # ============================================================
-
-          def is_strong_signal(sig_name, z):
-              if sig_name == "GAP_UP_PULLBACK":
-                  return True
-              rvol = float(z["rvol"])
-              adx = float(z["adx"])
-              rsi = float(z["rsi"])
-              close_pos = float(z["close_pos"])
-              if sig_name == "BREAKOUT WATCH":
-                  return (
-                      rvol >= STRONG_BREAKOUT_RVOL
-                      and close_pos >= STRONG_BREAKOUT_CLOSE_POS
-                      and 25.0 <= adx <= 45.0
-                      and bool(z["adx_up"])
-                      and bool(z["ma50_up"])
-                  )
-              if sig_name == "PULLBACK BUY":
-                  return (
-                      rvol >= STRONG_PULLBACK_RVOL
-                      and rsi >= STRONG_PULLBACK_RSI_MIN
-                      and bool(z["ma20_gt_50"])
-                      and bool(z["ma50_up"])
-                      and bool(z["bull"])
-                  )
-              return False
 
           def classify_buy_signal(symbol, z, regime_state, vix):
               price = float(z["close"])
@@ -380,8 +304,10 @@ jobs:
               if STRICT_UPTREND_ONLY and regime_state != "UPTREND":
                   return None
 
-              qty_factor = 1.0
+              regime_mult = 1.0 if regime_state == "UPTREND" else 0.5
+              qty_factor = regime_mult * (0.5 if defensive else 1.0)
 
+              # 1) High-conviction event-driven gap-up pullback
               if ENABLE_GAP_UP_PULLBACK and bool(z["gap_up_pullback"]):
                   return ("GAP_UP_PULLBACK", STOP_ATR, qty_factor, True)
 
@@ -391,57 +317,26 @@ jobs:
               trend_ok = bool(z["ma50_up"]) and price >= float(z["ma200"])
               di_up = float(z["pdi"]) > float(z["mdi"])
 
+              # 2) Stricter right-side breakout
               if (
                   adv_usd >= BREAKOUT_MIN_ADV_USD
                   and price > float(z["ma50"])
                   and price > float(z["high20"])
+                  and trend_ok
+                  and di_up
                   and float(z["rvol"]) >= BREAKOUT_MIN_RVOL
-                  and 22 <= float(z["adx"]) <= 45
+                  and BREAKOUT_MIN_ADX <= float(z["adx"]) <= 45.0
                   and bool(z["adx_up"])
-                  and float(z["rsi"]) <= 68
-                  and float(z["close_pos"]) >= 0.65
-                  and di_up
+                  and float(z["rsi"]) <= 68.0
+                  and float(z["close_pos"]) >= BREAKOUT_MIN_CLOSE_POS
               ):
-                  strong = is_strong_signal("BREAKOUT WATCH", z)
-                  return ("BREAKOUT WATCH", STOP_ATR, qty_factor, strong)
-
-              if (
-                  -1.5 <= float(z["ma50dist"]) <= 2.0
-                  and bool(z["ma20_gt_50"])
-                  and trend_ok
-                  and di_up
-                  and float(z["rvol"]) >= PULLBACK_MIN_RVOL
-                  and 44 <= float(z["rsi"]) <= 62
-                  and float(z["rsi"]) > float(z["rsi_prev"])
-                  and bool(z["bull"])
-                  and float(z["close_pos"]) >= 0.55
-              ):
-                  strong = is_strong_signal("PULLBACK BUY", z)
-                  return ("PULLBACK BUY", STOP_ATR, qty_factor, strong)
-
-              if (
-                  ENABLE_OVERSOLD_REVERSAL
-                  and float(z["rsi"]) < 28
-                  and float(z["hist"]) > float(z["hist_prev"])
-                  and bool(z["bull"])
-                  and trend_ok
-                  and di_up
-              ):
-                  return ("OVERSOLD REVERSAL WATCH", STOP_ATR, qty_factor, False)
+                  return ("BREAKOUT WATCH", STOP_ATR, qty_factor, True)
 
               return None
 
           def is_sell_signal(z):
-              price = float(z["close"])
-              ma50 = float(z["ma50"])
-              ma50_up = bool(z["ma50_up"])
-              rsi = float(z["rsi"])
-              hist = float(z["hist"])
-              hist_prev = float(z["hist_prev"])
-
-              trend_breakdown = (price < ma50) and (not ma50_up)
-              overbought_fade = (rsi >= 75) and (hist < hist_prev)
-              return trend_breakdown or overbought_fade
+              # Exit strictly on MA50 trend reversal (ignore short-term RSI overbought)
+              return (float(z["close"]) < float(z["ma50"])) and (not bool(z["ma50_up"]))
 
           # ============================================================
           # 6. MARKET REGIME (US SPY)
@@ -462,11 +357,7 @@ jobs:
               return prior.iloc[-1] if not prior.empty else "UNKNOWN"
 
           def main():
-              print(
-                  f"Downloading {len(SYMBOLS)} US tickers "
-                  f"from {START.date()} to {END_INPUT.date()}...",
-                  flush=True
-              )
+              print(f"Downloading {len(SYMBOLS)} US tickers from {START.date()} to {END_INPUT.date()}...", flush=True)
 
               data = {}
               errors = []
@@ -477,52 +368,36 @@ jobs:
                   try:
                       raw = fetch_history(symbol, DOWNLOAD_START, END)
                       if len(raw) < 220:
-                          message = f"INSUFFICIENT_HISTORY: {len(raw)} rows; need 220+"
-                          errors.append({"ticker": symbol, "error": message})
-                          download_status.append({
-                              "ticker": symbol, "status": "SKIPPED", "rows": len(raw), "reason": message
-                          })
-                          print(f"[{i}/{len(SYMBOLS)}] SKIP {symbol}: {len(raw)} bars", flush=True)
+                          msg = f"INSUFFICIENT_HISTORY: {len(raw)} rows; need 220+"
+                          errors.append({"ticker": symbol, "error": msg})
+                          download_status.append({"ticker": symbol, "status": "SKIPPED", "rows": len(raw), "reason": msg})
                           continue
-
                       data[symbol] = indicators(raw)
-                      download_status.append({
-                          "ticker": symbol, "status": "OK", "rows": len(raw), "reason": ""
-                      })
+                      download_status.append({"ticker": symbol, "status": "OK", "rows": len(raw), "reason": ""})
                       print(f"[{i}/{len(SYMBOLS)}] OK {symbol} ({len(raw)} bars)", flush=True)
                   except Exception as exc:
-                      message = f"{type(exc).__name__}: {exc}"
-                      errors.append({"ticker": symbol, "error": message})
-                      download_status.append({
-                          "ticker": symbol, "status": "FAILED", "rows": 0, "reason": message
-                      })
-                      print(f"[{i}/{len(SYMBOLS)}] ERROR {symbol}: {message}", flush=True)
+                      msg = f"{type(exc).__name__}: {exc}"
+                      errors.append({"ticker": symbol, "error": msg})
+                      download_status.append({"ticker": symbol, "status": "FAILED", "rows": 0, "reason": msg})
+                      print(f"[{i}/{len(SYMBOLS)}] ERROR {symbol}: {msg}", flush=True)
                   time.sleep(0.25)
 
               pd.DataFrame(download_status).to_csv(OUT / "download_status.csv", index=False)
 
-              try:
-                  proxy_df = fetch_history(PROXY_SYMBOL, DOWNLOAD_START, END)
-                  regime = make_regime(proxy_df)
-                  print(f"Proxy OK: US / {PROXY_SYMBOL} ({len(proxy_df)} bars)", flush=True)
-              except Exception as exc:
-                  errors.append({"ticker": f"PROXY:{PROXY_SYMBOL}", "error": str(exc)})
-                  raise RuntimeError(f"US proxy {PROXY_SYMBOL} unavailable: {exc}")
+              proxy_df = fetch_history(PROXY_SYMBOL, DOWNLOAD_START, END)
+              regime = make_regime(proxy_df)
 
               try:
-                  vix_df = fetch_history("^VIX", DOWNLOAD_START, END)
-                  vix = vix_df["Close"]
+                  vix = fetch_history("^VIX", DOWNLOAD_START, END)["Close"]
               except Exception as exc:
                   vix = pd.Series(dtype=float)
                   errors.append({"ticker": "PROXY:^VIX", "error": str(exc)})
-                  print(f"WARNING: VIX unavailable: {exc}", flush=True)
 
               signal_rows = []
               required_cols = [
-                  "close", "open", "high", "low", "rsi", "rsi_prev", "atr", "atr_pct",
-                  "adx", "adx_up", "pdi", "mdi", "ma20", "ma50", "ma200", "ma20_gt_50",
-                  "ma50_up", "hist", "hist_prev", "rvol", "high20", "close_pos",
-                  "bull", "ma50dist", "adv20"
+                  "close", "open", "high", "low", "rsi", "atr", "atr_pct", "adx", "adx_up",
+                  "pdi", "mdi", "ma20", "ma50", "ma200", "ma20_gt_50", "ma50_up",
+                  "rvol", "high20", "close_pos", "bull", "adv20"
               ]
 
               for symbol, x in data.items():
@@ -531,35 +406,23 @@ jobs:
                       state = get_regime_at(regime, date)
                       if state == "UNKNOWN":
                           continue
-
                       prior_vix = vix.loc[vix.index <= date] if not vix.empty else pd.Series(dtype=float)
                       vix_value = prior_vix.iloc[-1] if not prior_vix.empty else np.nan
-
                       row = x.loc[date]
                       if any(pd.isna(row[k]) for k in required_cols):
                           continue
-
                       adv_usd = float(row["adv20"])
                       if not np.isfinite(adv_usd) or adv_usd < MIN_ADV_USD:
                           continue
-
                       sig = classify_buy_signal(symbol, row, state, vix_value)
                       if sig:
                           signal_rows.append({
-                              "ticker": symbol,
-                              "date": date,
-                              "signal": sig[0],
-                              "strong_signal": bool(sig[3]),
-                              "close": float(row["close"]),
-                              "atr": float(row["atr"]),
-                              "atr_pct": float(row["atr_pct"]),
-                              "rsi": float(row["rsi"]),
-                              "adx": float(row["adx"]),
-                              "rvol": float(row["rvol"]),
-                              "close_pos": float(row["close_pos"]),
-                              "regime": state,
-                              "qty_factor": float(sig[2]),
-                              "adv_usd": float(adv_usd)
+                              "ticker": symbol, "date": date, "signal": sig[0],
+                              "strong_signal": bool(sig[3]), "close": float(row["close"]),
+                              "atr": float(row["atr"]), "atr_pct": float(row["atr_pct"]),
+                              "rsi": float(row["rsi"]), "adx": float(row["adx"]),
+                              "rvol": float(row["rvol"]), "close_pos": float(row["close_pos"]),
+                              "regime": state, "qty_factor": float(sig[2]), "adv_usd": float(adv_usd)
                           })
 
               signals = pd.DataFrame(signal_rows)
@@ -567,39 +430,7 @@ jobs:
                   signals["date"] = pd.to_datetime(signals["date"])
               signals.to_csv(OUT / "signals.csv", index=False)
 
-              accuracy_rows = []
-              for _, sig in signals.iterrows():
-                  symbol = sig["ticker"]
-                  signal_date = sig["date"]
-                  x = data[symbol]
-                  future = x.loc[x.index > signal_date]
-                  if future.empty:
-                      continue
-                  entry_date = future.index[0]
-                  entry = float(future.iloc[0]["open"])
-                  if not np.isfinite(entry) or entry <= 0:
-                      continue
-                  for horizon in (5, 10, 20):
-                      if len(future) < horizon:
-                          continue
-                      path = future.iloc[:horizon]
-                      exit_close = float(path.iloc[-1]["close"])
-                      ret = (exit_close / entry - 1) * 100
-                      mfe = (float(path["high"].max()) / entry - 1) * 100
-                      mae = (float(path["low"].min()) / entry - 1) * 100
-                      accuracy_rows.append({
-                          "ticker": symbol, "signal_date": signal_date, "entry_date": entry_date,
-                          "signal": sig["signal"], "horizon_days": horizon, "entry_price": entry,
-                          "exit_close": exit_close, "return_pct": ret, "win": ret > 0,
-                          "MFE_pct": mfe, "MAE_pct": mae
-                      })
-              accuracy = pd.DataFrame(accuracy_rows)
-              accuracy.to_csv(OUT / "signal_accuracy.csv", index=False)
-
-              fills = []
-              cycle_trades = []
-              equity_rows = []
-
+              fills, cycle_trades, equity_rows = [], [], []
               cash = INITIAL_CAPITAL
               open_positions = []
               pos_seq = 0
@@ -622,44 +453,27 @@ jobs:
                   sell_shares = min(sell_shares, pos["shares"])
                   if sell_shares <= 0:
                       return
-
                   exec_price = raw_price * (1 - SLIPPAGE_BPS / 10000)
                   avg_entry = pos["cost_basis_usd"] / pos["shares"]
                   allocated_entry_fee = pos["entry_fees_usd"] * (sell_shares / pos["shares"])
                   allocated_cost = avg_entry * sell_shares
-
                   gross_pnl = (exec_price - avg_entry) * sell_shares
                   fees_usd = allocated_entry_fee + FEE_PER_SIDE_USD
                   net_pnl = gross_pnl - fees_usd
-
                   cash += (exec_price * sell_shares) - FEE_PER_SIDE_USD
 
                   pos["realized_gross_pnl"] += gross_pnl
                   pos["realized_fees_usd"] += fees_usd
                   pos["realized_net_pnl"] += net_pnl
-                  pos["sold_notional_usd"] += exec_price * sell_shares
                   pos["exit_reasons"].append(reason)
 
                   fills.append({
-                      "position_id": pos["position_id"],
-                      "ticker": pos["ticker"],
-                      "signal": pos["signal"],
-                      "action": action_label,
-                      "exit_reason": reason,
-                      "date": date,
-                      "regime": day_regime,
-                      "gap_pct": gap_pct,
-                      "is_gap_5pct": abs(gap_pct) >= 5.0,
-                      "is_gap_8pct": abs(gap_pct) >= 8.0,
-                      "shares": sell_shares,
-                      "price": exec_price,
-                      "avg_entry": avg_entry,
-                      "gross_pnl_usd": gross_pnl,
-                      "fees_usd": fees_usd,
-                      "net_pnl": net_pnl,
+                      "position_id": pos["position_id"], "ticker": pos["ticker"], "signal": pos["signal"],
+                      "action": action_label, "exit_reason": reason, "date": date, "regime": day_regime,
+                      "gap_pct": gap_pct, "shares": sell_shares, "price": exec_price, "avg_entry": avg_entry,
+                      "gross_pnl_usd": gross_pnl, "fees_usd": fees_usd, "net_pnl": net_pnl,
                       "return_pct": (net_pnl / allocated_cost * 100) if allocated_cost > 0 else 0.0
                   })
-
                   pos["shares"] -= sell_shares
                   pos["cost_basis_usd"] -= allocated_cost
                   pos["entry_fees_usd"] -= allocated_entry_fee
@@ -668,35 +482,22 @@ jobs:
               def finalize_cycle(pos, exit_date, exit_regime, exit_gap_pct):
                   primary_reason = (
                       "STOP" if "STOP" in pos["exit_reasons"]
-                      else "TRAILING_STOP" if "TRAILING_STOP" in pos["exit_reasons"]
                       else "SELL_SIGNAL" if "SELL_SIGNAL" in pos["exit_reasons"]
                       else pos["exit_reasons"][-1] if pos["exit_reasons"] else "END_OF_TEST"
                   )
                   total_notional = pos["total_bought_usd"]
                   ret_pct = (pos["realized_net_pnl"] / total_notional * 100) if total_notional > 0 else 0.0
                   cycle_trades.append({
-                      "position_id": pos["position_id"],
-                      "ticker": pos["ticker"],
-                      "signal": pos["signal"],
-                      "entry_date": pos["entry_date"],
-                      "exit_date": exit_date,
-                      "entry_regime": pos["entry_regime"],
-                      "exit_regime": exit_regime,
-                      "exit_gap_pct": exit_gap_pct,
-                      "exit_is_gap_5pct": abs(exit_gap_pct) >= 5.0,
-                      "exit_is_gap_8pct": abs(exit_gap_pct) >= 8.0,
-                      "exit_reason": primary_reason,
-                      "tranches_bought": pos["tranches_bought"],
+                      "position_id": pos["position_id"], "ticker": pos["ticker"], "signal": pos["signal"],
+                      "entry_date": pos["entry_date"], "exit_date": exit_date,
+                      "entry_regime": pos["entry_regime"], "exit_regime": exit_regime,
+                      "exit_gap_pct": exit_gap_pct, "exit_is_gap_5pct": abs(exit_gap_pct) >= 5.0,
+                      "exit_reason": primary_reason, "tranches_bought": pos["tranches_bought"],
                       "pyramided": pos["tranches_bought"] > 1,
-                      "scaled_out": pos["tp1_done"] or pos["tp2_done"],
-                      "tp1_stop_locked": pos["tp1_stop_locked"],
                       "max_budget_pct_used": pos["max_budget_pct_used"],
-                      "total_bought_usd": total_notional,
-                      "gross_pnl_usd": pos["realized_gross_pnl"],
-                      "fees_usd": pos["realized_fees_usd"],
-                      "net_pnl": pos["realized_net_pnl"],
-                      "return_pct": ret_pct,
-                      "days": pos["days"]
+                      "total_bought_usd": total_notional, "gross_pnl_usd": pos["realized_gross_pnl"],
+                      "fees_usd": pos["realized_fees_usd"], "net_pnl": pos["realized_net_pnl"],
+                      "return_pct": ret_pct, "days": pos["days"]
                   })
 
               for date in all_dates:
@@ -711,72 +512,20 @@ jobs:
 
                       bar = x.loc[date]
                       pos["days"] += 1
-
-                      bar_high = float(bar["high"])
                       bar_low = float(bar["low"])
                       bar_close = float(bar["close"])
                       gap_pct = float(bar["gap_pct"]) if pd.notna(bar["gap_pct"]) else 0.0
 
-                      if bar_high > pos["highest_price"]:
-                          pos["highest_price"] = bar_high
-
-                      avg_entry = pos["cost_basis_usd"] / max(pos["shares"], 1)
-
-                      if (not pos["trailing_active"]) and (
-                          pos["highest_price"] >= avg_entry + TRAIL_ACTIVATE_ATR * pos["atr_signal"]
-                      ):
-                          pos["trailing_active"] = True
-
-                      if pos["trailing_active"]:
-                          new_stop = pos["highest_price"] - TRAIL_ATR * pos["atr_signal"]
-                          if new_stop > pos["stop"]:
-                              pos["stop"] = new_stop
-
+                      # 1) Protective 2.5 ATR stop
                       if bar_low <= pos["stop"]:
-                          reason = "TRAILING_STOP" if pos["trailing_active"] else "STOP"
                           close_position_tranche(
-                              pos, pos["shares"], pos["stop"], date, day_regime, gap_pct, reason, "EXIT"
+                              pos, pos["shares"], pos["stop"], date, day_regime, gap_pct, "STOP", "EXIT"
                           )
                           finalize_cycle(pos, date, day_regime, gap_pct)
                           continue
 
-                      if ENABLE_SCALE_OUT and pos["shares"] > 1:
-                          if (not pos["tp1_done"]) and (bar_high >= avg_entry + TP1_ATR * pos["atr_signal"]):
-                              sell_q = max(1, int(pos["shares"] * TP1_SELL_FRAC))
-                              if sell_q < pos["shares"]:
-                                  tp1_px = max(bar_low, avg_entry + TP1_ATR * pos["atr_signal"])
-                                  close_position_tranche(
-                                      pos, sell_q, tp1_px, date, day_regime, gap_pct, "SCALE_OUT_TP1", "SCALE_OUT_TP1"
-                                  )
-                                  pos["tp1_done"] = True
-                                  if LOCK_STOP_AFTER_TP1 and pos["shares"] > 0:
-                                      rem_avg = pos["cost_basis_usd"] / pos["shares"]
-                                      fee_buf = (pos["entry_fees_usd"] + FEE_PER_SIDE_USD) / pos["shares"]
-                                      slip_buf = rem_avg * (SLIPPAGE_BPS / 10000.0)
-                                      lock_stop = rem_avg + fee_buf + slip_buf
-                                      if lock_stop > pos["stop"]:
-                                          pos["stop"] = lock_stop
-                                          pos["tp1_stop_locked"] = True
-
-                          if (not pos["tp2_done"]) and pos["shares"] > 1 and (
-                              bar_high >= avg_entry + TP2_ATR * pos["atr_signal"]
-                          ):
-                              sell_q = max(1, int(pos["shares"] * TP2_SELL_FRAC))
-                              if sell_q < pos["shares"]:
-                                  tp2_px = max(bar_low, avg_entry + TP2_ATR * pos["atr_signal"])
-                                  close_position_tranche(
-                                      pos, sell_q, tp2_px, date, day_regime, gap_pct, "SCALE_OUT_TP2", "SCALE_OUT_TP2"
-                                  )
-                                  pos["tp2_done"] = True
-
-                      sell_sig = (
-                          pd.notna(bar["ma50"])
-                          and pd.notna(bar["rsi"])
-                          and pd.notna(bar["hist"])
-                          and pd.notna(bar["hist_prev"])
-                          and is_sell_signal(bar)
-                      )
-                      if sell_sig:
+                      # 2) Trend reversal exit (close < MA50 & MA50 turning down)
+                      if pd.notna(bar["ma50"]) and is_sell_signal(bar):
                           close_position_tranche(
                               pos, pos["shares"], bar_close, date, day_regime, gap_pct, "SELL_SIGNAL", "EXIT"
                           )
@@ -786,16 +535,10 @@ jobs:
                       still_open.append(pos)
 
                   open_positions = still_open
-
                   mtm = cash + sum(position_market_value_usd(pos, date) for pos in open_positions)
-                  equity_rows.append({
-                      "date": date,
-                      "equity": mtm,
-                      "cash": cash,
-                      "open_positions": len(open_positions)
-                  })
+                  equity_rows.append({"date": date, "equity": mtm, "cash": cash, "open_positions": len(open_positions)})
 
-                  # Pyramiding up to 100% single-stock budget
+                  # Pyramiding up to 50% budget
                   if ENABLE_PYRAMIDING and day_regime != "RISK_OFF":
                       for pos in open_positions:
                           if pos["tranches_bought"] >= (1 + PYRAMID_MAX_ADDS):
@@ -807,8 +550,7 @@ jobs:
                           prev_dates = x.index[x.index < date]
                           if len(prev_dates) == 0:
                               continue
-                          signal_date = prev_dates[-1]
-                          sig = signal_map.get((symbol, signal_date))
+                          sig = signal_map.get((symbol, prev_dates[-1]))
                           if sig is None or not bool(sig["strong_signal"]):
                               continue
                           if (pos["days"] - pos["last_add_day"]) < PYRAMID_MIN_DAYS_GAP:
@@ -816,35 +558,32 @@ jobs:
 
                           bar = x.loc[date]
                           avg_entry = pos["cost_basis_usd"] / max(pos["shares"], 1)
-                          is_gap_pb_add = sig["signal"] == "GAP_UP_PULLBACK"
-                          if (not is_gap_pb_add) and (
+                          if (sig["signal"] != "GAP_UP_PULLBACK") and (
                               float(bar["open"]) < avg_entry + PYRAMID_MIN_PROFIT_ATR * pos["atr_signal"]
                           ):
                               continue
 
-                          max_symbol_budget = mtm * MAX_SYMBOL_BUDGET_PCT
-                          remaining_budget = max_symbol_budget - pos["budget_used_usd"]
+                          remaining_budget = (mtm * MAX_SYMBOL_BUDGET_PCT) - pos["budget_used_usd"]
                           if remaining_budget <= 0:
                               continue
-
-                          add_budget = min(remaining_budget, mtm * PYRAMID_STEP_BUDGET_PCT, max(0.0, cash - FEE_PER_SIDE_USD))
+                          vol_mult = HIGH_VOL_QTY_MULT if symbol in HIGH_VOL_CAP else 1.0
+                          add_budget = min(remaining_budget, mtm * PYRAMID_STEP_BUDGET_PCT * vol_mult)
 
                           entry_raw = float(bar["open"])
                           atr = float(sig["atr"])
                           if not np.isfinite(entry_raw) or entry_raw <= 0 or not np.isfinite(atr) or atr <= 0:
                               continue
-
                           entry = entry_raw * (1 + SLIPPAGE_BPS / 10000)
                           shares_add = int(add_budget // entry)
+                          if symbol in LEVERAGED:
+                              shares_add = int(shares_add * 0.5)
                           if shares_add <= 0:
                               continue
 
                           notional_add = shares_add * entry
-                          total_cost = notional_add + FEE_PER_SIDE_USD
-                          if total_cost > cash:
+                          if notional_add + FEE_PER_SIDE_USD > cash:
                               continue
-
-                          cash -= total_cost
+                          cash -= (notional_add + FEE_PER_SIDE_USD)
                           pos["shares"] += shares_add
                           pos["cost_basis_usd"] += notional_add
                           pos["total_bought_usd"] += notional_add
@@ -853,37 +592,22 @@ jobs:
                           pos["tranches_bought"] += 1
                           pos["last_add_day"] = pos["days"]
                           pos["atr_signal"] = atr
-                          pos["max_budget_pct_used"] = max(
-                              pos["max_budget_pct_used"], pos["budget_used_usd"] / max(mtm, 1.0)
-                          )
+                          pos["max_budget_pct_used"] = max(pos["max_budget_pct_used"], pos["budget_used_usd"] / max(mtm, 1.0))
 
                           if RECALC_STOP_ON_PYRAMID:
-                              new_avg = pos["cost_basis_usd"] / pos["shares"]
-                              recalc_stop = new_avg - STOP_ATR * atr
+                              recalc_stop = (pos["cost_basis_usd"] / pos["shares"]) - STOP_ATR * atr
                               if recalc_stop > pos["stop"]:
                                   pos["stop"] = recalc_stop
 
                           fills.append({
-                              "position_id": pos["position_id"],
-                              "ticker": symbol,
-                              "signal": sig["signal"],
-                              "action": "PYRAMID",
-                              "exit_reason": "",
-                              "date": date,
-                              "regime": day_regime,
+                              "position_id": pos["position_id"], "ticker": symbol, "signal": sig["signal"],
+                              "action": "PYRAMID", "exit_reason": "", "date": date, "regime": day_regime,
                               "gap_pct": float(bar["gap_pct"]) if pd.notna(bar["gap_pct"]) else 0.0,
-                              "is_gap_5pct": False,
-                              "is_gap_8pct": False,
-                              "shares": shares_add,
-                              "price": entry,
-                              "avg_entry": pos["cost_basis_usd"] / pos["shares"],
-                              "gross_pnl_usd": 0.0,
-                              "fees_usd": FEE_PER_SIDE_USD,
-                              "net_pnl": -FEE_PER_SIDE_USD,
-                              "return_pct": 0.0
+                              "shares": shares_add, "price": entry, "avg_entry": pos["cost_basis_usd"] / pos["shares"],
+                              "gross_pnl_usd": 0.0, "fees_usd": FEE_PER_SIDE_USD, "net_pnl": -FEE_PER_SIDE_USD, "return_pct": 0.0
                           })
 
-                  # New entries (Strong signals go straight to 60% of equity, capped only by available cash)
+                  # New entries (20% base budget, GAP_UP_PULLBACK prioritized)
                   candidates = []
                   for symbol, x in data.items():
                       if date not in x.index:
@@ -891,31 +615,18 @@ jobs:
                       prev_dates = x.index[x.index < date]
                       if len(prev_dates) == 0:
                           continue
-                      signal_date = prev_dates[-1]
-                      key = (symbol, signal_date)
-                      if key not in signal_map:
-                          continue
-                      if any(p["ticker"] == symbol for p in open_positions):
+                      key = (symbol, prev_dates[-1])
+                      if key not in signal_map or any(p["ticker"] == symbol for p in open_positions):
                           continue
                       sig = signal_map[key]
-                      sig_prio = (
-                          0 if sig["signal"] == "GAP_UP_PULLBACK"
-                          else 1 if sig["signal"] == "BREAKOUT WATCH"
-                          else 2
-                      )
-                      signal_rank = (0 if bool(sig["strong_signal"]) else 1, sig_prio)
-                      candidates.append((signal_rank, -float(sig["adv_usd"]), symbol, x, signal_date, sig))
+                      sig_prio = 0 if sig["signal"] == "GAP_UP_PULLBACK" else 1
+                      candidates.append((sig_prio, -float(sig["adv_usd"]), symbol, x, prev_dates[-1], sig))
 
                   candidates.sort(key=lambda z: (z[0], z[1], z[2]))
 
                   for _, _, symbol, x, signal_date, sig in candidates:
                       if len(open_positions) >= MAX_OPEN_POSITIONS:
                           break
-                      if cash <= FEE_PER_SIDE_USD:
-                          break
-                      if date not in x.index:
-                          continue
-
                       bar = x.loc[date]
                       entry_raw = float(bar["open"])
                       atr = float(sig["atr"])
@@ -923,69 +634,40 @@ jobs:
                           continue
 
                       entry = entry_raw * (1 + SLIPPAGE_BPS / 10000)
-                      base_pct = STRONG_INITIAL_BUDGET_PCT if bool(sig["strong_signal"]) else ORDER_BUDGET_PCT
-                      target_budget = min(mtm * base_pct, max(0.0, cash - FEE_PER_SIDE_USD))
-                      shares = int(target_budget // entry)
+                      regime_mult = float(sig["qty_factor"])
+                      vol_mult = HIGH_VOL_QTY_MULT if symbol in HIGH_VOL_CAP else 1.0
+                      order_budget = mtm * ORDER_BUDGET_PCT * vol_mult
+                      risk_shares = int((order_budget * RISK_PCT * regime_mult) // (STOP_ATR * atr))
+                      budget_shares = int((order_budget * regime_mult) // entry)
+                      shares = min(risk_shares, budget_shares)
+                      if symbol in LEVERAGED:
+                          shares = int(shares * 0.5)
                       if shares <= 0:
                           continue
 
                       notional_usd = shares * entry
-                      total_buy_cost = notional_usd + FEE_PER_SIDE_USD
-                      if not np.isfinite(notional_usd) or notional_usd <= 0 or total_buy_cost > cash:
+                      if notional_usd + FEE_PER_SIDE_USD > cash:
                           continue
-
-                      cash -= total_buy_cost
+                      cash -= (notional_usd + FEE_PER_SIDE_USD)
                       pos_seq += 1
                       pos_id = f"POS-{pos_seq:05d}"
 
                       open_positions.append({
-                          "position_id": pos_id,
-                          "ticker": symbol,
-                          "signal": sig["signal"],
-                          "signal_date": signal_date,
-                          "entry_date": date,
-                          "entry_regime": day_regime,
-                          "shares": shares,
-                          "cost_basis_usd": notional_usd,
-                          "total_bought_usd": notional_usd,
-                          "budget_used_usd": notional_usd,
-                          "max_budget_pct_used": notional_usd / max(mtm, 1.0),
-                          "entry_fees_usd": FEE_PER_SIDE_USD,
-                          "realized_gross_pnl": 0.0,
-                          "realized_fees_usd": 0.0,
-                          "realized_net_pnl": 0.0,
-                          "sold_notional_usd": 0.0,
-                          "exit_reasons": [],
-                          "stop": entry - STOP_ATR * atr,
-                          "highest_price": entry,
-                          "trailing_active": False,
-                          "tp1_done": False,
-                          "tp2_done": False,
-                          "tp1_stop_locked": False,
-                          "atr_signal": atr,
-                          "days": 0,
-                          "last_add_day": 0,
-                          "tranches_bought": 1
+                          "position_id": pos_id, "ticker": symbol, "signal": sig["signal"],
+                          "entry_date": date, "entry_regime": day_regime, "shares": shares,
+                          "cost_basis_usd": notional_usd, "total_bought_usd": notional_usd,
+                          "budget_used_usd": notional_usd, "max_budget_pct_used": notional_usd / max(mtm, 1.0),
+                          "entry_fees_usd": FEE_PER_SIDE_USD, "realized_gross_pnl": 0.0,
+                          "realized_fees_usd": 0.0, "realized_net_pnl": 0.0, "exit_reasons": [],
+                          "stop": entry - STOP_ATR * atr, "atr_signal": atr,
+                          "days": 0, "last_add_day": 0, "tranches_bought": 1
                       })
-
                       fills.append({
-                          "position_id": pos_id,
-                          "ticker": symbol,
-                          "signal": sig["signal"],
-                          "action": "ENTRY",
-                          "exit_reason": "",
-                          "date": date,
-                          "regime": day_regime,
+                          "position_id": pos_id, "ticker": symbol, "signal": sig["signal"],
+                          "action": "ENTRY", "exit_reason": "", "date": date, "regime": day_regime,
                           "gap_pct": float(bar["gap_pct"]) if pd.notna(bar["gap_pct"]) else 0.0,
-                          "is_gap_5pct": False,
-                          "is_gap_8pct": False,
-                          "shares": shares,
-                          "price": entry,
-                          "avg_entry": entry,
-                          "gross_pnl_usd": 0.0,
-                          "fees_usd": FEE_PER_SIDE_USD,
-                          "net_pnl": -FEE_PER_SIDE_USD,
-                          "return_pct": 0.0
+                          "shares": shares, "price": entry, "avg_entry": entry,
+                          "gross_pnl_usd": 0.0, "fees_usd": FEE_PER_SIDE_USD, "net_pnl": -FEE_PER_SIDE_USD, "return_pct": 0.0
                       })
 
               for pos in open_positions:
@@ -1009,30 +691,8 @@ jobs:
 
               fills_df = pd.DataFrame(fills)
               fills_df.to_csv(OUT / "order_fills.csv", index=False)
-
               trade_df = pd.DataFrame(cycle_trades)
               trade_df.to_csv(OUT / "trade_history.csv", index=False)
-
-              if not trade_df.empty:
-                  stop_df = trade_df[trade_df["exit_reason"] == "STOP"].copy()
-                  stop_df.to_csv(OUT / "stop_diagnostics.csv", index=False)
-                  if not stop_df.empty:
-                      stop_summary = (
-                          stop_df.groupby(["exit_regime", "exit_is_gap_5pct", "exit_is_gap_8pct"])
-                          .agg(
-                              stop_trades=("net_pnl", "count"),
-                              avg_gap_pct=("exit_gap_pct", "mean"),
-                              avg_return_pct=("return_pct", "mean"),
-                              net_pnl_usd=("net_pnl", "sum")
-                          )
-                          .reset_index()
-                      )
-                  else:
-                      stop_summary = pd.DataFrame()
-              else:
-                  pd.DataFrame().to_csv(OUT / "stop_diagnostics.csv", index=False)
-                  stop_summary = pd.DataFrame()
-              stop_summary.to_csv(OUT / "stop_by_regime_and_gap.csv", index=False)
 
               equity = pd.DataFrame(equity_rows)
               if not equity.empty:
@@ -1044,11 +704,9 @@ jobs:
 
               def summarize(group):
                   r = group["return_pct"].dropna()
-                  wins = r[r > 0]
-                  losses = r[r <= 0]
-                  gross_profit = group.loc[group["net_pnl"] > 0, "net_pnl"].sum()
-                  gross_loss = abs(group.loc[group["net_pnl"] < 0, "net_pnl"].sum())
-                  pf = gross_profit / gross_loss if gross_loss > 0 else np.nan
+                  wins, losses = r[r > 0], r[r <= 0]
+                  gp = group.loc[group["net_pnl"] > 0, "net_pnl"].sum()
+                  gl = abs(group.loc[group["net_pnl"] < 0, "net_pnl"].sum())
                   return pd.Series({
                       "trades": len(r),
                       "win_rate_pct": (r > 0).mean() * 100 if len(r) else np.nan,
@@ -1056,122 +714,43 @@ jobs:
                       "median_return_pct": r.median() if len(r) else np.nan,
                       "avg_win_pct": wins.mean() if len(wins) else np.nan,
                       "avg_loss_pct": losses.mean() if len(losses) else np.nan,
-                      "profit_factor": pf,
+                      "avg_days": group["days"].mean() if len(r) else np.nan,
+                      "profit_factor": gp / gl if gl > 0 else np.nan,
                       "net_pnl_usd": group["net_pnl"].sum()
                   })
 
-              by_signal = trade_df.groupby("signal").apply(summarize).reset_index() if not trade_df.empty else pd.DataFrame()
-              by_signal.to_csv(OUT / "strategy_by_signal.csv", index=False)
-
-              by_exit = trade_df.groupby("exit_reason").apply(summarize).reset_index() if not trade_df.empty else pd.DataFrame()
-              by_exit.to_csv(OUT / "strategy_by_exit_reason.csv", index=False)
-
-              if not accuracy.empty:
-                  accuracy_summary = (
-                      accuracy.groupby(["signal", "horizon_days"])
-                      .agg(
-                          observations=("return_pct", "count"),
-                          win_rate_pct=("win", lambda x: x.mean() * 100),
-                          avg_return_pct=("return_pct", "mean"),
-                          median_return_pct=("return_pct", "median"),
-                          avg_MFE_pct=("MFE_pct", "mean"),
-                          avg_MAE_pct=("MAE_pct", "mean")
-                      )
-                      .reset_index()
-                  )
-              else:
-                  accuracy_summary = pd.DataFrame()
-              accuracy_summary.to_csv(OUT / "signal_accuracy_summary.csv", index=False)
-
-              benchmark_rows = []
-              for ticker in ("SPY", "QQQ"):
-                  try:
-                      b = fetch_history(ticker, START, END)
-                      c = b["Close"].dropna()
-                      if len(c) > 1:
-                          benchmark_rows.append({
-                              "benchmark": ticker,
-                              "start": c.index[0],
-                              "end": c.index[-1],
-                              "total_return_pct": (c.iloc[-1] / c.iloc[0] - 1) * 100
-                          })
-                  except Exception as exc:
-                      errors.append({"ticker": f"BENCHMARK:{ticker}", "error": str(exc)})
-              benchmark_df = pd.DataFrame(benchmark_rows)
-              benchmark_df.to_csv(OUT / "benchmark_comparison.csv", index=False)
-
-              errors_df = pd.DataFrame(errors)
-              errors_df.to_csv(OUT / "data_errors.csv", index=False)
+              (trade_df.groupby("signal").apply(summarize).reset_index() if not trade_df.empty else pd.DataFrame()).to_csv(OUT / "strategy_by_signal.csv", index=False)
+              (trade_df.groupby("exit_reason").apply(summarize).reset_index() if not trade_df.empty else pd.DataFrame()).to_csv(OUT / "strategy_by_exit_reason.csv", index=False)
+              pd.DataFrame(errors).to_csv(OUT / "data_errors.csv", index=False)
 
               total_return = (equity["equity"].iloc[-1] / INITIAL_CAPITAL - 1) * 100 if not equity.empty else np.nan
               max_dd = equity["drawdown_pct"].min() if not equity.empty else np.nan
-
               if not equity.empty:
-                  daily_returns = equity["equity"].pct_change().dropna()
-                  elapsed_days = max(1, (pd.Timestamp(equity["date"].iloc[-1]) - pd.Timestamp(equity["date"].iloc[0])).days)
-                  years = elapsed_days / 365.25
-                  annualized_return = (
-                      ((equity["equity"].iloc[-1] / INITIAL_CAPITAL) ** (1 / years) - 1) * 100
-                      if years > 0 and equity["equity"].iloc[-1] > 0 else np.nan
-                  )
-                  sharpe = (
-                      daily_returns.mean() / daily_returns.std() * np.sqrt(252)
-                      if len(daily_returns) > 1 and daily_returns.std() > 0 else np.nan
-                  )
+                  dr = equity["equity"].pct_change().dropna()
+                  years = max(1, (equity["date"].iloc[-1] - equity["date"].iloc[0]).days) / 365.25
+                  ann_ret = ((equity["equity"].iloc[-1] / INITIAL_CAPITAL) ** (1 / years) - 1) * 100 if equity["equity"].iloc[-1] > 0 else np.nan
+                  sharpe = dr.mean() / dr.std() * np.sqrt(252) if len(dr) > 1 and dr.std() > 0 else np.nan
               else:
-                  annualized_return = np.nan
-                  sharpe = np.nan
-
-              stop_count = int((trade_df["exit_reason"] == "STOP").sum()) if not trade_df.empty else 0
-              stop_risk_off_pct = (
-                  float((trade_df.loc[trade_df["exit_reason"] == "STOP", "exit_regime"] == "RISK_OFF").mean() * 100)
-                  if stop_count > 0 else np.nan
-              )
-              stop_gap5_pct = (
-                  float(trade_df.loc[trade_df["exit_reason"] == "STOP", "exit_is_gap_5pct"].mean() * 100)
-                  if stop_count > 0 else np.nan
-              )
-
-              gap_df = trade_df[trade_df["signal"] == "GAP_UP_PULLBACK"] if not trade_df.empty else pd.DataFrame()
-              gap_cycles = len(gap_df)
-              gap_win_rate = float((gap_df["net_pnl"] > 0).mean() * 100) if gap_cycles > 0 else np.nan
+                  ann_ret, sharpe = np.nan, np.nan
 
               summary_row = {
                   "start_date": str(START.date()),
                   "end_date_inclusive": str(END_INPUT.date()),
                   "initial_capital_usd": INITIAL_CAPITAL,
                   "order_budget_pct": ORDER_BUDGET_PCT,
-                  "strong_initial_budget_pct": STRONG_INITIAL_BUDGET_PCT,
                   "max_symbol_budget_pct": MAX_SYMBOL_BUDGET_PCT,
-                  "disable_position_caps": DISABLE_POSITION_CAPS,
-                  "recalc_stop_on_pyramid": RECALC_STOP_ON_PYRAMID,
-                  "lock_stop_after_tp1": LOCK_STOP_AFTER_TP1,
-                  "enable_gap_up_pullback": ENABLE_GAP_UP_PULLBACK,
-                  "gap_up_min_pct": GAP_UP_MIN_PCT,
-                  "gap_up_min_rvol": GAP_UP_MIN_RVOL,
-                  "enable_pyramiding": ENABLE_PYRAMIDING,
-                  "pyramid_max_adds": PYRAMID_MAX_ADDS,
-                  "enable_scale_out": ENABLE_SCALE_OUT,
-                  "fee_per_side_usd": FEE_PER_SIDE_USD,
                   "stop_atr": STOP_ATR,
-                  "trail_activate_atr": TRAIL_ACTIVATE_ATR,
-                  "trail_atr": TRAIL_ATR,
+                  "enable_scale_out": ENABLE_SCALE_OUT,
+                  "enable_trailing_stop": ENABLE_TRAILING_STOP,
                   "final_equity_usd": float(equity["equity"].iloc[-1]) if not equity.empty else np.nan,
                   "total_return_pct": total_return,
-                  "annualized_return_pct": annualized_return,
+                  "annualized_return_pct": ann_ret,
                   "max_drawdown_pct": max_dd,
                   "sharpe_daily_252": sharpe,
                   "avg_cash_ratio_pct": float((equity["cash"] / equity["equity"]).mean() * 100) if not equity.empty else np.nan,
                   "closed_cycles": len(trade_df),
                   "total_fills": len(fills_df),
-                  "gap_pullback_cycles": gap_cycles,
-                  "gap_pullback_win_rate_pct": gap_win_rate,
-                  "pyramided_cycles": int(trade_df["pyramided"].sum()) if not trade_df.empty else 0,
-                  "scaled_out_cycles": int(trade_df["scaled_out"].sum()) if not trade_df.empty else 0,
-                  "tp1_stop_locked_cycles": int(trade_df["tp1_stop_locked"].sum()) if not trade_df.empty else 0,
-                  "stop_cycles": stop_count,
-                  "stop_in_risk_off_pct": stop_risk_off_pct,
-                  "stop_gap_5pct_share": stop_gap5_pct,
+                  "avg_holding_days": float(trade_df["days"].mean()) if not trade_df.empty else np.nan,
                   "win_rate_pct": float((trade_df["net_pnl"] > 0).mean() * 100) if not trade_df.empty else np.nan,
                   "total_net_pnl_usd": float(trade_df["net_pnl"].sum()) if not trade_df.empty else 0.0,
                   "total_fees_usd": float(trade_df["fees_usd"].sum()) if not trade_df.empty else 0.0,
@@ -1179,14 +758,13 @@ jobs:
                   "successful_tickers": sum(1 for x in download_status if x["status"] == "OK"),
                   "failed_or_skipped_tickers": sum(1 for x in download_status if x["status"] != "OK")
               }
-              summary_df = pd.DataFrame([summary_row])
-              summary_df.to_csv(OUT / "summary.csv", index=False)
+              pd.DataFrame([summary_row]).to_csv(OUT / "summary.csv", index=False)
 
               if not equity.empty:
                   plt.figure(figsize=(11, 5))
                   plt.plot(equity["date"], equity["equity"], label="Strategy equity")
                   plt.axhline(INITIAL_CAPITAL, linestyle="--", label="Initial capital")
-                  plt.title("Swing Strategy Backtest Equity Curve V8.3 (Moomoo US Concentrated 60/100)")
+                  plt.title("Swing Strategy Backtest Equity Curve V9 (Moomoo US Trend-Hold)")
                   plt.xlabel("Date")
                   plt.ylabel("Equity (USD)")
                   plt.legend()
@@ -1203,7 +781,7 @@ jobs:
                   plt.savefig(OUT / "drawdown.png", dpi=140)
                   plt.close()
 
-              print("BACKTEST V8.3 (MOOMOO US CONCENTRATED 60/100) COMPLETE", flush=True)
+              print("BACKTEST V9 (MOOMOO US TREND-HOLD) COMPLETE", flush=True)
 
           try:
               main()
@@ -1218,7 +796,7 @@ jobs:
         run: |
           if [ -f backtest_results/summary.csv ]; then
             {
-              echo "### Backtest V8.3 Summary (Moomoo US Concentrated 60/100)"
+              echo "### Backtest V9 Summary (Moomoo US Trend-Hold)"
               python - <<'PY'
           import pandas as pd
           df = pd.read_csv("backtest_results/summary.csv")
@@ -1237,7 +815,7 @@ jobs:
       - name: Upload backtest results
         uses: actions/upload-artifact@v4
         with:
-          name: swing-backtest-v8-3-moomoo-results
+          name: swing-backtest-v9-moomoo-results
           path: backtest_results/
           if-no-files-found: warn
           retention-days: 90
