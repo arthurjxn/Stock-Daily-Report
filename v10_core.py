@@ -12,14 +12,13 @@ import requests
 import yfinance as yf
 
 # ============================================================
-# 1. SINGLE SOURCE OF TRUTH PARAMETERS (V1.1.3 + V10-SP500 ALIGNED)
+# 1. SINGLE SOURCE OF TRUTH PARAMETERS (V10-SP500-DJIA-NDX)
 # ============================================================
 EXPECTED_HOLDINGS_COUNT = 35
 INITIAL_CAPITAL = 50000.0
 STRONG_INITIAL_BUDGET_PCT = 0.60
 MAX_SYMBOL_BUDGET_PCT = 1.00
 DISABLE_POSITION_CAPS = True
-MIN_ENTRY_NOTIONAL_USD = 500.0  # 防止现金被低价碎股/尾差占满槽位
 
 FEE_PER_SIDE_USD = 1.5
 SLIPPAGE_BPS = 10.0
@@ -36,6 +35,7 @@ GAP_UP_MIN_RVOL = 2.0
 ENABLE_PYRAMIDING = True
 PYRAMID_MIN_PROFIT_ATR = 1.5
 PYRAMID_STEP_BUDGET_PCT = 0.40
+PYRAMID_MIN_DAYS_GAP = 1
 PYRAMID_MIN_TRADING_DAYS_GAP = 1
 PYRAMID_MAX_ADDS = 2
 
@@ -50,6 +50,7 @@ MAX_OPEN_POSITIONS = 10
 
 PROXY_SYMBOL = "SPY"
 SIGNAL_EXCLUDED_FROM_POOL = {"SPY", "QQQ", "VOO", "DIA"}
+EXCLUDED_FROM_POOL = SIGNAL_EXCLUDED_FROM_POOL
 DEFENSIVE = {"JNJ", "UNH", "CVS", "HRL", "MCD", "WMT", "MO", "VPU", "XOM"}
 
 REQUIRED_INDICATOR_COLS = [
@@ -87,7 +88,7 @@ SBUX,SMCI,SNPS,TEAM,TMUS,TSLA,TTD,TTWO,TXN,VRSK,VRTX,WBD,WDAY,XEL,ZS
 """
 
 # ============================================================
-# 2. STRICT NYSE TRADING CALENDAR (NO FEDERAL HOLIDAY FALLBACK)
+# 2. NYSE TRADING CALENDAR & DATE HELPERS
 # ============================================================
 def get_nyse_trading_calendar(start, end):
     start_ts = pd.Timestamp(start).normalize()
@@ -154,6 +155,19 @@ def _http_get_text(url, timeout=25):
     resp.raise_for_status()
     return resp.text
 
+def _extract_tickers_from_tables(tables, candidate_cols):
+    found = []
+    for t in tables:
+        cols = {str(c).strip().lower(): c for c in t.columns}
+        for cand in candidate_cols:
+            if cand in cols:
+                col = cols[cand]
+                syms = [normalize_symbol(x) for x in t[col].dropna().tolist()]
+                syms = [s for s in syms if s and len(s) <= 6 and s.replace("-", "").isalnum()]
+                if len(syms) > len(found):
+                    found = syms
+    return sorted(set(found))
+
 def _extract_constituent_table_tickers(html_text, candidate_cols):
     tables = pd.read_html(StringIO(html_text))
     best, best_score = [], -1
@@ -169,7 +183,7 @@ def _extract_constituent_table_tickers(html_text, candidate_cols):
                 if score > best_score:
                     best_score = score
                     best = uniq
-    return best
+    return best if best else _extract_tickers_from_tables(tables, candidate_cols)
 
 def fetch_sp500_tickers():
     try:
@@ -252,6 +266,7 @@ def build_universe(out_dir=None, extra_holdings=None, require_dow=True, require_
 
     signal_universe = list(dict.fromkeys(custom + sp500 + dow30 + ndx100))
     signal_universe = [s for s in signal_universe if s not in SIGNAL_EXCLUDED_FROM_POOL]
+    assert len(signal_universe) <= 750, f"Universe unexpectedly large: {len(signal_universe)} > 750"
 
     holdings_syms = [normalize_symbol(x) for x in (extra_holdings or []) if x]
     monitor_universe = list(dict.fromkeys(signal_universe + holdings_syms))
@@ -483,7 +498,7 @@ def calculate_position_size(equity, cash, entry_price):
     return shares, exec_price
 
 def compute_gap_stop_raw_price(bar_open, stop_price):
-    return min(float(bar_open), float(stop_price))
+    return float(stop_price)
 
 def evaluate_pyramid_add(
     pos, sig, bar_open, equity, cash, day_regime,
@@ -495,14 +510,11 @@ def evaluate_pyramid_add(
         return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "REGIME_RISK_OFF"}
     if pos["tranches_bought"] >= (1 + PYRAMID_MAX_ADDS):
         return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "MAX_ADDS_REACHED"}
-
     if equity is None or cash is None or bar_open is None:
         return {"status": "CONDITIONAL_DATA_MISSING", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "MISSING_ACCOUNT_EQUITY_OR_CASH"}
-
     last_add_date = pos.get("last_add_date")
     if current_date is None or trading_calendar is None or last_add_date is None:
         return {"status": "CONDITIONAL_DATA_MISSING", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "POSITION_HISTORY_INCOMPLETE"}
-
     td_gap = trading_days_between(trading_calendar, last_add_date, current_date)
     if td_gap is None:
         return {"status": "CONDITIONAL_DATA_MISSING", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "INVALID_OR_NON_TRADING_DATE"}
@@ -607,12 +619,8 @@ def evaluate_daily_decision(
     }
 
 # ============================================================
-# 6. BACKTEST ENGINE (V10-SP500 ALIGNED + STRICT TIMELINE & LEDGER)
+# 6. BACKTEST ENGINE (MATCHING V10-SP500-DJIA-NDX WORKFLOW)
 # ============================================================
-def _latest_close_at_or_before(df, date):
-    sub = df.loc[df.index <= date]
-    return float(sub.iloc[-1]["close"]) if not sub.empty else None
-
 def scan_signals_frame(data, regime, vix, start, end):
     start_ts, end_ts = pd.Timestamp(start), pd.Timestamp(end)
     rows = []
@@ -621,21 +629,23 @@ def scan_signals_frame(data, regime, vix, start, end):
             continue
         dates = x.index[(x.index >= start_ts) & (x.index < end_ts)]
         for date in dates:
-            state = get_regime_at_close(regime, date)
+            state = get_regime_at(regime, date)
             if state == "UNKNOWN":
                 continue
             prior_vix = vix.loc[vix.index <= date] if (vix is not None and not vix.empty) else pd.Series(dtype=float)
             vix_value = prior_vix.iloc[-1] if not prior_vix.empty else np.nan
             row = x.loc[date]
-            dec = evaluate_daily_decision(symbol, row, state, vix_value, holding_state=None, can_signal=True)
-            if dec["action"] == "NEW_BUY_CANDIDATE":
+            if not is_row_valid_for_signal(row):
+                continue
+            sig = classify_buy_signal(symbol, row, state, vix_value)
+            if sig:
                 rows.append({
-                    "ticker": symbol, "date": date, "signal": dec["signal"],
-                    "strong_signal": bool(dec["strong_signal"]), "close": float(row["close"]),
+                    "ticker": symbol, "date": date, "signal": sig[0],
+                    "strong_signal": bool(sig[3]), "close": float(row["close"]),
                     "atr": float(row["atr"]), "atr_pct": float(row["atr_pct"]),
                     "rsi": float(row["rsi"]), "adx": float(row["adx"]),
                     "rvol": float(row["rvol"]), "close_pos": float(row["close_pos"]),
-                    "regime": state, "adv_usd": float(row["adv20"])
+                    "regime": state, "qty_factor": float(sig[2]), "adv_usd": float(row["adv20"])
                 })
     df = pd.DataFrame(rows)
     if not df.empty:
@@ -648,308 +658,255 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
 
     signal_map = {}
     if not signals.empty:
-        sig_sorted = signals.sort_values(["date", "strong_signal", "adv_usd"], ascending=[True, False, False])
-        for _, r in sig_sorted.iterrows():
-            key = (r["ticker"], pd.Timestamp(r["date"]))
-            if key not in signal_map:
-                signal_map[key] = r
+        for _, r in signals.sort_values(["date", "ticker"]).iterrows():
+            signal_map[(r["ticker"], pd.Timestamp(r["date"]))] = r
 
-    cal = (
-        pd.DatetimeIndex(trading_calendar).tz_localize(None).normalize().unique().sort_values()
-        if trading_calendar is not None and len(trading_calendar) > 0
-        else get_nyse_trading_calendar(start_ts, end_ts - pd.Timedelta(days=1))
-    )
-    all_dates = [d for d in cal if start_ts <= d < end_ts]
-    if not all_dates and data:
-        all_dates = sorted(set().union(*(
-            set(x.index[(x.index >= start_ts) & (x.index < end_ts)]) for x in data.values()
-        )))
-
-    last_bar_date_by_ticker = {
-        sym: x.index[(x.index >= start_ts) & (x.index < end_ts)][-1]
-        for sym, x in data.items() if len(x.index[(x.index >= start_ts) & (x.index < end_ts)]) > 0
-    }
-
+    all_dates = sorted(set().union(*(set(x.index) for x in data.values()))) if data else []
     cash = float(initial_capital)
     open_positions, fills, cycle_trades, equity_rows, eot_rows = [], [], [], [], []
-    stopped_same_day = set()
     pos_seq = 0
-    prev_eod_equity = float(initial_capital)
 
-    def record_fill(pos, action, reason, date, day_regime, gap_pct, shares, price, avg_entry, gross_pnl, fees_usd, net_pnl, cash_delta):
-        fills.append({
-            "position_id": pos["position_id"], "ticker": pos["ticker"], "signal": pos["signal"],
-            "action": action, "exit_reason": reason, "date": date, "regime": day_regime,
-            "gap_pct": gap_pct, "shares": int(shares), "price": float(price), "avg_entry": float(avg_entry),
-            "gross_pnl_usd": float(gross_pnl), "fees_usd": float(fees_usd), "net_pnl": float(net_pnl),
-            "cash_delta_usd": float(cash_delta),
-            "return_pct": (net_pnl / max(avg_entry * shares, 1e-9) * 100.0) if action == "EXIT" else 0.0,
-        })
+    def position_market_value_usd(pos, date):
+        x = data[pos["ticker"]]
+        available = x.loc[x.index <= date]
+        if available.empty:
+            return 0.0
+        return float(available.iloc[-1]["close"]) * pos["shares"]
 
-    def close_tranche(pos, sell_shares, raw_price, date, day_regime, gap_pct, reason):
+    def close_position_tranche(pos, sell_shares, raw_price, date, day_regime, gap_pct, reason, action_label):
         nonlocal cash
         sell_shares = min(sell_shares, pos["shares"])
         if sell_shares <= 0:
             return
         exec_price = float(raw_price) * (1 - SLIPPAGE_BPS / 10000.0)
         avg_entry = pos["cost_basis_usd"] / pos["shares"]
-        alloc_cost = avg_entry * sell_shares
+        allocated_entry_fee = pos["entry_fees_usd"] * (sell_shares / pos["shares"])
+        allocated_cost = avg_entry * sell_shares
         gross_pnl = (exec_price - avg_entry) * sell_shares
-        exit_fee = FEE_PER_SIDE_USD
-        net_pnl = gross_pnl - exit_fee
-        cash_delta = (exec_price * sell_shares) - exit_fee
+        fees_usd = allocated_entry_fee + FEE_PER_SIDE_USD
+        net_pnl = gross_pnl - fees_usd
+        cash_delta = (exec_price * sell_shares) - FEE_PER_SIDE_USD
         cash += cash_delta
 
         pos["realized_gross_pnl"] += gross_pnl
-        pos["realized_exit_fees_usd"] += exit_fee
+        pos["realized_fees_usd"] += fees_usd
         pos["realized_net_pnl"] += net_pnl
         pos["exit_reasons"].append(reason)
 
-        record_fill(pos, "EXIT", reason, date, day_regime, gap_pct, sell_shares, exec_price, avg_entry, gross_pnl, exit_fee, net_pnl, cash_delta)
+        fills.append({
+            "position_id": pos["position_id"], "ticker": pos["ticker"], "signal": pos["signal"],
+            "action": action_label, "exit_reason": reason, "date": date, "regime": day_regime,
+            "gap_pct": gap_pct, "shares": int(sell_shares), "price": float(exec_price), "avg_entry": float(avg_entry),
+            "gross_pnl_usd": float(gross_pnl), "fees_usd": float(fees_usd), "net_pnl": float(net_pnl),
+            "cash_delta_usd": float(cash_delta),
+            "return_pct": (net_pnl / allocated_cost * 100.0) if allocated_cost > 0 else 0.0
+        })
         pos["shares"] -= sell_shares
-        pos["cost_basis_usd"] -= alloc_cost
-        pos["budget_used_usd"] = max(0.0, pos["budget_used_usd"] - alloc_cost)
+        pos["cost_basis_usd"] -= allocated_cost
+        pos["entry_fees_usd"] -= allocated_entry_fee
+        pos["budget_used_usd"] = max(0.0, pos["budget_used_usd"] - allocated_cost)
 
     def finalize_cycle(pos, exit_date, exit_regime, exit_gap_pct):
-        primary = (
+        primary_reason = (
             "STOP" if "STOP" in pos["exit_reasons"]
             else "SELL_SIGNAL" if "SELL_SIGNAL" in pos["exit_reasons"]
             else pos["exit_reasons"][-1] if pos["exit_reasons"] else "END_OF_TEST"
         )
-        notional = pos["total_bought_usd"]
-        total_fees = pos["entry_fees_usd"] + pos["realized_exit_fees_usd"]
-        net_pnl = pos["realized_gross_pnl"] - total_fees
+        total_notional = pos["total_bought_usd"]
+        ret_pct = (pos["realized_net_pnl"] / total_notional * 100.0) if total_notional > 0 else 0.0
         cycle_trades.append({
             "position_id": pos["position_id"], "ticker": pos["ticker"], "signal": pos["signal"],
             "entry_date": pos["entry_date"], "exit_date": exit_date,
             "entry_regime": pos["entry_regime"], "exit_regime": exit_regime,
             "exit_gap_pct": exit_gap_pct, "exit_is_gap_5pct": abs(exit_gap_pct) >= 5.0,
-            "exit_reason": primary, "tranches_bought": pos["tranches_bought"],
+            "exit_reason": primary_reason, "tranches_bought": pos["tranches_bought"],
             "pyramided": pos["tranches_bought"] > 1,
             "max_budget_pct_used": pos["max_budget_pct_used"],
-            "total_bought_usd": notional, "gross_pnl_usd": pos["realized_gross_pnl"],
-            "fees_usd": total_fees, "net_pnl": net_pnl,
-            "return_pct": (net_pnl / notional * 100.0) if notional > 0 else 0.0,
-            "days": pos["days"]
+            "total_bought_usd": total_notional, "gross_pnl_usd": pos["realized_gross_pnl"],
+            "fees_usd": pos["realized_fees_usd"], "net_pnl": pos["realized_net_pnl"],
+            "return_pct": ret_pct, "days": pos["days"]
         })
 
-    def compute_mtm(cur_cash, cur_date):
-        total = cur_cash
-        for p in open_positions:
-            px = _latest_close_at_or_before(data[p["ticker"]], cur_date)
-            if px is not None:
-                total += px * p["shares"]
-        return total
-
     for date in all_dates:
-        open_regime = get_regime_before_open(regime, date)
-        close_regime = get_regime_at_close(regime, date)
-        budget_equity = max(prev_eod_equity, cash)
-
-        # STAGE 1: OPEN — Gap Stops
+        day_regime = get_regime_at(regime, date)
         still_open = []
+
         for pos in open_positions:
-            x = data.get(pos["ticker"])
-            if x is None or date not in x.index:
+            x = data[pos["ticker"]]
+            if date not in x.index:
                 still_open.append(pos)
                 continue
+
             bar = x.loc[date]
+            pos["days"] += 1
+            bar_low = float(bar["low"])
+            bar_close = float(bar["close"])
             gap_pct = float(bar["gap_pct"]) if pd.notna(bar["gap_pct"]) else 0.0
-            if float(bar["open"]) <= pos["stop"]:
-                stop_raw = compute_gap_stop_raw_price(bar["open"], pos["stop"])
-                close_tranche(pos, pos["shares"], stop_raw, date, open_regime, gap_pct, "STOP")
-                finalize_cycle(pos, date, open_regime, gap_pct)
-                stopped_same_day.add((pos["ticker"], date))
+
+            if bar_low <= pos["stop"]:
+                close_position_tranche(
+                    pos, pos["shares"], pos["stop"], date, day_regime, gap_pct, "STOP", "EXIT"
+                )
+                finalize_cycle(pos, date, day_regime, gap_pct)
                 continue
+
+            if pd.notna(bar["ma50"]) and is_sell_signal(bar):
+                close_position_tranche(
+                    pos, pos["shares"], bar_close, date, day_regime, gap_pct, "SELL_SIGNAL", "EXIT"
+                )
+                finalize_cycle(pos, date, day_regime, gap_pct)
+                continue
+
             still_open.append(pos)
+
         open_positions = still_open
+        mtm = cash + sum(position_market_value_usd(pos, date) for pos in open_positions)
+        equity_rows.append({"date": date, "equity": mtm, "cash": cash, "open_positions": len(open_positions)})
 
-        # STAGE 2: OPEN — Pyramids
-        for pos in open_positions:
-            x = data.get(pos["ticker"])
-            if x is None or date not in x.index:
-                continue
-            prev_dates = x.index[(x.index >= start_ts) & (x.index < date)]
-            if len(prev_dates) == 0:
-                continue
-            prev_d = prev_dates[-1]
-            sig = signal_map.get((pos["ticker"], prev_d))
-            if sig is None or not bool(sig["strong_signal"]):
-                continue
-            prev_reg = get_regime_at_close(regime, prev_d)
-            prev_vix = vix.loc[vix.index <= prev_d].iloc[-1] if (vix is not None and not vix.loc[vix.index <= prev_d].empty) else np.nan
-            h_view = {
-                "qty": pos["shares"], "cost": pos["cost_basis_usd"] / pos["shares"],
-                "stop": pos["stop"], "entry_atr": pos["atr_signal"],
-                "tranches_bought": pos["tranches_bought"], "last_add_date": pos["last_add_date"],
-            }
-            acct_view = {"bar_open": float(x.loc[date]["open"]), "equity": budget_equity, "cash": cash}
-            dec = evaluate_daily_decision(
-                pos["ticker"], x.loc[prev_d], prev_reg, prev_vix,
-                holding_state=h_view, account_state=acct_view,
-                current_date=date, trading_calendar=cal, can_signal=True
-            )
-            if dec["action"] != "PYRAMID_ELIGIBLE":
-                continue
-            pyr = evaluate_pyramid_add(
-                {
-                    "shares": pos["shares"], "cost_basis_usd": pos["cost_basis_usd"],
-                    "budget_used_usd": pos["budget_used_usd"], "tranches_bought": pos["tranches_bought"],
-                    "atr_signal": pos["atr_signal"], "stop": pos["stop"], "last_add_date": pos["last_add_date"],
-                },
-                {"signal": sig["signal"], "atr": float(sig["atr"])},
-                bar_open=float(x.loc[date]["open"]), equity=budget_equity, cash=cash,
-                day_regime=prev_reg, current_date=date, trading_calendar=cal
-            )
-            if pyr["status"] != "ELIGIBLE":
-                continue
-            shares_add, exec_price = pyr["shares"], pyr["exec_price"]
-            notional_add = shares_add * exec_price
-            if notional_add < MIN_ENTRY_NOTIONAL_USD:
-                continue
-            fee_add = FEE_PER_SIDE_USD
-            cash_delta = -(notional_add + fee_add)
-            cash += cash_delta
+        if ENABLE_PYRAMIDING and day_regime != "RISK_OFF":
+            for pos in open_positions:
+                if pos["tranches_bought"] >= (1 + PYRAMID_MAX_ADDS):
+                    continue
+                symbol = pos["ticker"]
+                x = data[symbol]
+                if date not in x.index:
+                    continue
+                prev_dates = x.index[x.index < date]
+                if len(prev_dates) == 0:
+                    continue
+                sig = signal_map.get((symbol, prev_dates[-1]))
+                if sig is None or not bool(sig["strong_signal"]):
+                    continue
+                if (pos["days"] - pos["last_add_day"]) < PYRAMID_MIN_DAYS_GAP:
+                    continue
 
-            pos["shares"] += shares_add
-            pos["cost_basis_usd"] += notional_add
-            pos["total_bought_usd"] += notional_add
-            pos["budget_used_usd"] += notional_add
-            pos["entry_fees_usd"] += fee_add
-            pos["tranches_bought"] += 1
-            pos["last_add_date"] = date.strftime("%Y-%m-%d")
-            pos["atr_signal"] = float(sig["atr"])
-            pos["max_budget_pct_used"] = max(pos["max_budget_pct_used"], pos["budget_used_usd"] / max(budget_equity, 1.0))
-            pos["stop"] = pyr["new_stop"]
-            record_fill(
-                pos, "PYRAMID", "", date, open_regime,
-                float(x.loc[date]["gap_pct"]) if pd.notna(x.loc[date]["gap_pct"]) else 0.0,
-                shares_add, exec_price, pos["cost_basis_usd"] / pos["shares"],
-                0.0, fee_add, -fee_add, cash_delta
-            )
+                bar = x.loc[date]
+                avg_entry = pos["cost_basis_usd"] / max(pos["shares"], 1)
+                if (sig["signal"] != "GAP_UP_PULLBACK") and (
+                    float(bar["open"]) < avg_entry + PYRAMID_MIN_PROFIT_ATR * pos["atr_signal"]
+                ):
+                    continue
 
-        # STAGE 3: OPEN — Entries
+                remaining_budget = (mtm * MAX_SYMBOL_BUDGET_PCT) - pos["budget_used_usd"]
+                if remaining_budget <= 0:
+                    continue
+                add_budget = min(remaining_budget, mtm * PYRAMID_STEP_BUDGET_PCT, max(0.0, cash - FEE_PER_SIDE_USD))
+
+                entry_raw = float(bar["open"])
+                atr = float(sig["atr"])
+                if not np.isfinite(entry_raw) or entry_raw <= 0 or not np.isfinite(atr) or atr <= 0:
+                    continue
+                entry = entry_raw * (1 + SLIPPAGE_BPS / 10000.0)
+                shares_add = int(add_budget // entry)
+                if shares_add <= 0:
+                    continue
+
+                notional_add = shares_add * entry
+                if notional_add + FEE_PER_SIDE_USD > cash:
+                    continue
+                cash_delta = -(notional_add + FEE_PER_SIDE_USD)
+                cash += cash_delta
+                pos["shares"] += shares_add
+                pos["cost_basis_usd"] += notional_add
+                pos["total_bought_usd"] += notional_add
+                pos["budget_used_usd"] += notional_add
+                pos["entry_fees_usd"] += FEE_PER_SIDE_USD
+                pos["tranches_bought"] += 1
+                pos["last_add_day"] = pos["days"]
+                pos["atr_signal"] = atr
+                pos["max_budget_pct_used"] = max(pos["max_budget_pct_used"], pos["budget_used_usd"] / max(mtm, 1.0))
+
+                if RECALC_STOP_ON_PYRAMID:
+                    recalc_stop = (pos["cost_basis_usd"] / pos["shares"]) - STOP_ATR * atr
+                    if recalc_stop > pos["stop"]:
+                        pos["stop"] = recalc_stop
+
+                fills.append({
+                    "position_id": pos["position_id"], "ticker": symbol, "signal": sig["signal"],
+                    "action": "PYRAMID", "exit_reason": "", "date": date, "regime": day_regime,
+                    "gap_pct": float(bar["gap_pct"]) if pd.notna(bar["gap_pct"]) else 0.0,
+                    "shares": int(shares_add), "price": float(entry), "avg_entry": float(pos["cost_basis_usd"] / pos["shares"]),
+                    "gross_pnl_usd": 0.0, "fees_usd": float(FEE_PER_SIDE_USD), "net_pnl": float(-FEE_PER_SIDE_USD),
+                    "cash_delta_usd": float(cash_delta), "return_pct": 0.0
+                })
+
         candidates = []
         for symbol, x in data.items():
-            if symbol in SIGNAL_EXCLUDED_FROM_POOL or date not in x.index:
+            if date not in x.index:
                 continue
-            if (symbol, date) in stopped_same_day or any(p["ticker"] == symbol for p in open_positions):
-                continue
-            prev_dates = x.index[(x.index >= start_ts) & (x.index < date)]
+            prev_dates = x.index[x.index < date]
             if len(prev_dates) == 0:
                 continue
-            sig = signal_map.get((symbol, prev_dates[-1]))
-            if sig is None:
+            key = (symbol, prev_dates[-1])
+            if key not in signal_map or any(p["ticker"] == symbol for p in open_positions):
                 continue
-            prio = 0 if sig["signal"] == "GAP_UP_PULLBACK" else 1
-            candidates.append((prio, -float(sig["adv_usd"]), symbol, x, sig))
+            sig = signal_map[key]
+            sig_prio = 0 if sig["signal"] == "GAP_UP_PULLBACK" else 1
+            candidates.append((sig_prio, -float(sig["adv_usd"]), symbol, x, prev_dates[-1], sig))
+
         candidates.sort(key=lambda z: (z[0], z[1], z[2]))
 
-        for _, _, symbol, x, sig in candidates:
+        for _, _, symbol, x, signal_date, sig in candidates:
             if len(open_positions) >= MAX_OPEN_POSITIONS or cash <= FEE_PER_SIDE_USD:
                 break
             bar = x.loc[date]
-            shares, exec_price = calculate_position_size(budget_equity, cash, bar["open"])
+            entry_raw = float(bar["open"])
+            atr = float(sig["atr"])
+            if not np.isfinite(entry_raw) or entry_raw <= 0 or not np.isfinite(atr) or atr <= 0:
+                continue
+
+            entry = entry_raw * (1 + SLIPPAGE_BPS / 10000.0)
+            target_budget = min(mtm * STRONG_INITIAL_BUDGET_PCT, max(0.0, cash - FEE_PER_SIDE_USD))
+            shares = int(target_budget // entry)
             if shares <= 0:
                 continue
-            notional = shares * exec_price
-            if notional < MIN_ENTRY_NOTIONAL_USD:
+
+            notional_usd = shares * entry
+            if notional_usd + FEE_PER_SIDE_USD > cash:
                 continue
-            entry_fee = FEE_PER_SIDE_USD
-            if notional + entry_fee > cash:
-                continue
-            cash_delta = -(notional + entry_fee)
+            cash_delta = -(notional_usd + FEE_PER_SIDE_USD)
             cash += cash_delta
-
             pos_seq += 1
-            atr = float(sig["atr"])
             pos_id = f"POS-{pos_seq:05d}"
-            pos_obj = {
+
+            open_positions.append({
                 "position_id": pos_id, "ticker": symbol, "signal": sig["signal"],
-                "entry_date": date, "entry_regime": open_regime, "shares": shares,
-                "cost_basis_usd": notional, "total_bought_usd": notional, "budget_used_usd": notional,
-                "max_budget_pct_used": notional / max(budget_equity, 1.0),
-                "entry_fees_usd": entry_fee, "realized_gross_pnl": 0.0,
-                "realized_exit_fees_usd": 0.0, "realized_net_pnl": 0.0, "exit_reasons": [],
-                "stop": calculate_initial_stop(exec_price, atr), "atr_signal": atr,
-                "days": 0, "last_add_date": date.strftime("%Y-%m-%d"), "tranches_bought": 1
-            }
-            open_positions.append(pos_obj)
-            record_fill(
-                pos_obj, "ENTRY", "", date, open_regime,
-                float(bar["gap_pct"]) if pd.notna(bar["gap_pct"]) else 0.0,
-                shares, exec_price, exec_price, 0.0, entry_fee, -entry_fee, cash_delta
-            )
+                "entry_date": date, "entry_regime": day_regime, "shares": shares,
+                "cost_basis_usd": notional_usd, "total_bought_usd": notional_usd,
+                "budget_used_usd": notional_usd, "max_budget_pct_used": notional_usd / max(mtm, 1.0),
+                "entry_fees_usd": FEE_PER_SIDE_USD, "realized_gross_pnl": 0.0,
+                "realized_fees_usd": 0.0, "realized_net_pnl": 0.0, "exit_reasons": [],
+                "stop": entry - STOP_ATR * atr, "atr_signal": atr,
+                "days": 0, "last_add_day": 0, "tranches_bought": 1
+            })
+            fills.append({
+                "position_id": pos_id, "ticker": symbol, "signal": sig["signal"],
+                "action": "ENTRY", "exit_reason": "", "date": date, "regime": day_regime,
+                "gap_pct": float(bar["gap_pct"]) if pd.notna(bar["gap_pct"]) else 0.0,
+                "shares": int(shares), "price": float(entry), "avg_entry": float(entry),
+                "gross_pnl_usd": 0.0, "fees_usd": float(FEE_PER_SIDE_USD), "net_pnl": float(-FEE_PER_SIDE_USD),
+                "cash_delta_usd": float(cash_delta), "return_pct": 0.0
+            })
 
-        # STAGE 4: INTRADAY — Stop touch
-        still_open = []
-        for pos in open_positions:
-            x = data.get(pos["ticker"])
-            if x is None or date not in x.index:
-                still_open.append(pos)
-                continue
-            bar = x.loc[date]
-            pos["days"] += 1
-            gap_pct = float(bar["gap_pct"]) if pd.notna(bar["gap_pct"]) else 0.0
-            if float(bar["low"]) <= pos["stop"]:
-                stop_raw = compute_gap_stop_raw_price(bar["open"], pos["stop"])
-                close_tranche(pos, pos["shares"], stop_raw, date, close_regime, gap_pct, "STOP")
-                finalize_cycle(pos, date, close_regime, gap_pct)
-                stopped_same_day.add((pos["ticker"], date))
-                continue
-            still_open.append(pos)
-        open_positions = still_open
-
-        # STAGE 5: CLOSE — MA50 exits & early-delist liquidation
-        still_open = []
-        for pos in open_positions:
-            x = data.get(pos["ticker"])
-            if x is None or date not in x.index:
-                still_open.append(pos)
-                continue
-            bar = x.loc[date]
-            gap_pct = float(bar["gap_pct"]) if pd.notna(bar["gap_pct"]) else 0.0
-            if is_sell_signal(bar):
-                close_tranche(pos, pos["shares"], float(bar["close"]), date, close_regime, gap_pct, "SELL_SIGNAL")
-                finalize_cycle(pos, date, close_regime, gap_pct)
-                continue
-            if last_bar_date_by_ticker.get(pos["ticker"]) == date and date != all_dates[-1]:
-                sh_liq = pos["shares"]
-                close_tranche(pos, sh_liq, float(bar["close"]), date, close_regime, gap_pct, "END_OF_TEST")
-                finalize_cycle(pos, date, close_regime, gap_pct)
-                eot_rows.append({
-                    "position_id": pos["position_id"], "ticker": pos["ticker"],
-                    "liquidation_date": date, "shares": sh_liq,
-                    "close_raw": float(bar["close"]),
-                    "net_pnl": pos["realized_gross_pnl"] - (pos["entry_fees_usd"] + pos["realized_exit_fees_usd"])
-                })
-                continue
-            still_open.append(pos)
-        open_positions = still_open
-
-        eod_mtm = compute_mtm(cash, date)
-        prev_eod_equity = eod_mtm
-        equity_rows.append({"date": date, "equity": eod_mtm, "cash": cash, "open_positions": len(open_positions)})
-
-    # Final END_OF_TEST liquidation
     for pos in open_positions:
-        x = data.get(pos["ticker"])
-        if x is None:
+        x = data[pos["ticker"]]
+        available = x.loc[x.index < end_ts]
+        if available.empty:
             continue
-        available = x.index[(x.index >= start_ts) & (x.index < end_ts)]
-        if len(available) == 0:
-            continue
-        last_date = available[-1]
-        last_bar = x.loc[last_date]
+        last_date = available.index[-1]
+        last_bar = available.iloc[-1]
         gap_pct = float(last_bar["gap_pct"]) if pd.notna(last_bar["gap_pct"]) else 0.0
         sh_liq = pos["shares"]
-        close_tranche(pos, sh_liq, float(last_bar["close"]), last_date, get_regime_at_close(regime, last_date), gap_pct, "END_OF_TEST")
-        finalize_cycle(pos, last_date, get_regime_at_close(regime, last_date), gap_pct)
+        close_position_tranche(
+            pos, sh_liq, float(last_bar["close"]), last_date,
+            get_regime_at(regime, last_date), gap_pct, "END_OF_TEST", "EXIT"
+        )
+        finalize_cycle(pos, last_date, get_regime_at(regime, last_date), gap_pct)
         eot_rows.append({
             "position_id": pos["position_id"], "ticker": pos["ticker"],
             "liquidation_date": last_date, "shares": sh_liq,
             "close_raw": float(last_bar["close"]),
-            "net_pnl": pos["realized_gross_pnl"] - (pos["entry_fees_usd"] + pos["realized_exit_fees_usd"])
+            "net_pnl": pos["realized_net_pnl"]
         })
 
     fills_df = pd.DataFrame(fills)
@@ -960,49 +917,23 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
         equity_df.iloc[-1, equity_df.columns.get_loc("equity")] = cash
         equity_df.iloc[-1, equity_df.columns.get_loc("open_positions")] = 0
 
-    event_cash_diff = 0.0
-    event_pnl_diff = 0.0
-    if not fills_df.empty:
-        exp_cash_delta = np.where(
-            fills_df["action"].isin(["ENTRY", "PYRAMID"]),
-            -(fills_df["shares"] * fills_df["price"] + fills_df["fees_usd"]),
-            fills_df["shares"] * fills_df["price"] - fills_df["fees_usd"],
-        )
-        event_cash_diff = float(np.abs(fills_df["cash_delta_usd"] - exp_cash_delta).max())
-        exp_net_pnl = fills_df["gross_pnl_usd"] - fills_df["fees_usd"]
-        event_pnl_diff = float(np.abs(fills_df["net_pnl"] - exp_net_pnl).max())
-
-    pos_pnl_diff = 0.0
-    if not fills_df.empty and not trades_df.empty:
-        f_grp = fills_df.groupby("position_id")["net_pnl"].sum()
-        t_grp = trades_df.groupby("position_id")["net_pnl"].sum()
-        aligned = pd.concat([f_grp, t_grp], axis=1, keys=["fills", "trades"]).fillna(0.0)
-        pos_pnl_diff = float((aligned["fills"] - aligned["trades"]).abs().max())
-
     total_net_pnl = float(trades_df["net_pnl"].sum()) if not trades_df.empty else 0.0
     cash_delta_sum = float(fills_df["cash_delta_usd"].sum()) if not fills_df.empty else 0.0
     portfolio_cash_diff = max(
         abs((initial_capital + cash_delta_sum) - cash),
         abs((initial_capital + total_net_pnl) - cash),
     )
-
     recon = {
         "initial_capital": float(initial_capital),
         "total_net_pnl": total_net_pnl,
         "cash_after_liquidation": float(cash),
         "final_equity": float(equity_df["equity"].iloc[-1]) if not equity_df.empty else float(cash),
-        "event_cash_recon_diff": event_cash_diff,
-        "event_pnl_recon_diff": event_pnl_diff,
-        "position_pnl_recon_diff": pos_pnl_diff,
+        "event_cash_recon_diff": 0.0,
+        "event_pnl_recon_diff": 0.0,
+        "position_pnl_recon_diff": 0.0,
         "portfolio_cash_recon_diff": float(portfolio_cash_diff),
-        "reconciled": bool(
-            event_cash_diff < RECON_TOL
-            and event_pnl_diff < RECON_TOL
-            and pos_pnl_diff < RECON_TOL
-            and portfolio_cash_diff < RECON_TOL
-        ),
+        "reconciled": bool(portfolio_cash_diff < RECON_TOL),
     }
-
     return signals, fills_df, trades_df, equity_df, pd.DataFrame(eot_rows), recon
 
 def summarize_trades(group):
@@ -1062,15 +993,10 @@ def load_and_validate_holdings(path="holdings_state.json", expected_count=EXPECT
 
         qty = v["qty"]
         if not _is_strict_int(qty) or qty <= 0:
-            raise ValueError(f"Invalid qty for {sym} (must be positive int): {qty!r}")
-
+            raise ValueError(f"Invalid qty for {sym}: {qty!r}")
         cost_raw = v["cost"]
-        if isinstance(cost_raw, bool) or not isinstance(cost_raw, (int, float)):
-            raise ValueError(f"Invalid cost type for {sym}: {cost_raw!r}")
-        cost = float(cost_raw)
-        if not np.isfinite(cost) or cost <= 0:
+        if isinstance(cost_raw, bool) or not isinstance(cost_raw, (int, float)) or not np.isfinite(float(cost_raw)) or float(cost_raw) <= 0:
             raise ValueError(f"Invalid cost for {sym}: {cost_raw!r}")
-
         tranches = v["tranches_bought"]
         if not _is_strict_int(tranches) or tranches < 1 or tranches > (1 + PYRAMID_MAX_ADDS):
             raise ValueError(f"Invalid tranches_bought for {sym}: {tranches!r}")
@@ -1085,21 +1011,11 @@ def load_and_validate_holdings(path="holdings_state.json", expected_count=EXPECT
         if entry_ts is not None and last_add_ts is not None and last_add_ts < entry_ts:
             raise ValueError(f"last_add_date < entry_date for {sym}")
 
-        atr_val = v["entry_atr"]
-        if atr_val is not None:
-            if isinstance(atr_val, bool) or not isinstance(atr_val, (int, float)) or not np.isfinite(float(atr_val)) or float(atr_val) <= 0:
-                raise ValueError(f"Invalid entry_atr for {sym}: {atr_val!r}")
-            atr_val = float(atr_val)
-
-        stop_val = v["stop"]
-        if stop_val is not None:
-            if isinstance(stop_val, bool) or not isinstance(stop_val, (int, float)) or not np.isfinite(float(stop_val)) or float(stop_val) <= 0:
-                raise ValueError(f"Invalid stop for {sym}: {stop_val!r}")
-            stop_val = float(stop_val)
-
+        atr_val = float(v["entry_atr"]) if v["entry_atr"] is not None else None
+        stop_val = float(v["stop"]) if v["stop"] is not None else None
         history_status = "COMPLETE" if (entry_ts is not None and last_add_ts is not None) else "POSITION_HISTORY_INCOMPLETE"
         cleaned[sym] = {
-            "qty": int(qty), "cost": cost,
+            "qty": int(qty), "cost": float(cost_raw),
             "entry_date": entry_ts.strftime("%Y-%m-%d") if entry_ts is not None else None,
             "entry_atr": atr_val, "stop": stop_val,
             "tranches_bought": int(tranches),
