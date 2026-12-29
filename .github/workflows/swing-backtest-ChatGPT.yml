@@ -1,4 +1,4 @@
-name: Swing Strategy Historical Backtest V11 (Moomoo US Earnings-Safe & Relaxed)
+name: Swing Strategy Historical Backtest V12 (Moomoo US V10 + Earnings-Safe)
 
 on:
   workflow_dispatch:
@@ -60,7 +60,7 @@ jobs:
           warnings.filterwarnings("ignore")
 
           # ============================================================
-          # 1. CONFIGURATION (V11 = V10 + EARNINGS EXIT + RELAXED FILTERS)
+          # 1. CONFIGURATION (V12 = V10 + EARNINGS-SAFE, CONTROLLED)
           # ============================================================
 
           OUT = Path("backtest_results")
@@ -81,14 +81,14 @@ jobs:
           FEE_PER_SIDE_USD = 1.5
           SLIPPAGE_BPS = 10.0
 
-          # Earnings risk control: exit before earnings, re-enter only after direction confirms
+          # Earnings risk control (from V11)
           ENABLE_EARNINGS_EXIT = True
           EARNINGS_EXIT_DAYS_BEFORE = 2
           POST_EARNINGS_CONFIRM_DAYS = 2
 
-          # Relaxed market regime & VIX filter
-          ALLOW_RISK_OFF_ENTRY = True
-          PANIC_VIX_THRESHOLD = 40.0
+          # Restored V10 market regime & VIX filters
+          ALLOW_RISK_OFF_ENTRY = False
+          PANIC_VIX_THRESHOLD = 30.0
 
           # Wide stop to avoid whip-outs; hold until MA50 trend reversal
           STOP_ATR = 2.5
@@ -101,12 +101,12 @@ jobs:
           GAP_UP_MIN_PCT = 10.0
           GAP_UP_MIN_RVOL = 2.0
 
-          # Relaxed pyramiding cadence
+          # Restored V10 pyramiding cadence
           ENABLE_PYRAMIDING = True
-          PYRAMID_MIN_PROFIT_ATR = 0.5
+          PYRAMID_MIN_PROFIT_ATR = 1.5
           PYRAMID_STEP_BUDGET_PCT = 0.40
-          PYRAMID_MIN_DAYS_GAP = 0
-          PYRAMID_MAX_ADDS = 3             # Up to 4 tranches total
+          PYRAMID_MIN_DAYS_GAP = 1
+          PYRAMID_MAX_ADDS = 2
 
           # V10 stricter buy filters
           STRICT_UPTREND_ONLY = False
@@ -593,8 +593,8 @@ jobs:
                   vix_value = prior_vix.iloc[-1] if not prior_vix.empty else np.nan
                   panic_now = pd.notna(vix_value) and float(vix_value) >= PANIC_VIX_THRESHOLD
 
-                  # Relaxed pyramiding (allowed even in RISK_OFF unless panic)
-                  if ENABLE_PYRAMIDING and (not panic_now):
+                  # Restored V10 pyramiding (blocked in RISK_OFF and panic)
+                  if ENABLE_PYRAMIDING and (day_regime != "RISK_OFF") and (not panic_now):
                       for pos in open_positions:
                           if pos["tranches_bought"] >= (1 + PYRAMID_MAX_ADDS):
                               continue
@@ -796,6 +796,7 @@ jobs:
                   "earnings_exit_days_before": EARNINGS_EXIT_DAYS_BEFORE,
                   "post_earnings_confirm_days": POST_EARNINGS_CONFIRM_DAYS,
                   "allow_risk_off_entry": ALLOW_RISK_OFF_ENTRY,
+                  "panic_vix_threshold": PANIC_VIX_THRESHOLD,
                   "pyramid_max_adds": PYRAMID_MAX_ADDS,
                   "pyramid_min_days_gap": PYRAMID_MIN_DAYS_GAP,
                   "pyramid_min_profit_atr": PYRAMID_MIN_PROFIT_ATR,
@@ -821,7 +822,7 @@ jobs:
                   plt.figure(figsize=(11, 5))
                   plt.plot(equity["date"], equity["equity"], label="Strategy equity")
                   plt.axhline(INITIAL_CAPITAL, linestyle="--", label="Initial capital")
-                  plt.title("Swing Strategy Backtest Equity Curve V11 (Moomoo US Earnings-Safe & Relaxed)")
+                  plt.title("Swing Strategy Backtest Equity Curve V12 (Moomoo US V10 + Earnings-Safe)")
                   plt.xlabel("Date")
                   plt.ylabel("Equity (USD)")
                   plt.legend()
@@ -838,7 +839,7 @@ jobs:
                   plt.savefig(OUT / "drawdown.png", dpi=140)
                   plt.close()
 
-              print("BACKTEST V11 COMPLETE", flush=True)
+              print("BACKTEST V12 COMPLETE", flush=True)
 
           try:
               main()
@@ -853,7 +854,7 @@ jobs:
         run: |
           if [ -f backtest_results/summary.csv ]; then
             {
-              echo "### Backtest V11 Summary (Moomoo US Earnings-Safe & Relaxed)"
+              echo "### Backtest V12 Summary (Moomoo US V10 + Earnings-Safe)"
               python - <<'PY'
           import pandas as pd
           df = pd.read_csv("backtest_results/summary.csv")
@@ -872,7 +873,7 @@ jobs:
       - name: Upload backtest results
         uses: actions/upload-artifact@v4
         with:
-          name: swing-backtest-v11-moomoo-results
+          name: swing-backtest-v12-moomoo-results
           path: backtest_results/
           if-no-files-found: warn
           retention-days: 90
