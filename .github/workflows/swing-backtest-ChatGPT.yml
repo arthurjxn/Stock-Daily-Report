@@ -119,11 +119,20 @@ jobs:
           META,AVGO,MSFT,LLY,TSLA,WMT,V,JPM,XOM,JNJ,CSCO
           """
 
+          NDX100_STATIC_FALLBACK = """
+          AAPL,ABNB,ADBE,ADI,ADP,ADSK,AEP,AMAT,AMD,AMGN,AMZN,ANSS,APP,ARM,ASML,
+          AVGO,AXON,AZN,BIIB,BKNG,BKR,CCEP,CDNS,CDW,CEG,CHTR,CMCSA,COST,CPRX,CRWD,
+          CSCO,CSGP,CSX,CTAS,CTSH,DASH,DDOG,DXCM,EA,EBAY,EXC,FANG,FAST,FTNT,GEHC,
+          GFS,GILD,GOOG,GOOGL,HON,IDXX,ILMN,INTC,INTU,ISRG,KDP,KHC,KLAC,LIN,LRCX,
+          LULU,MAR,MCHP,MDB,MDLZ,MELI,META,MNST,MRNA,MRVL,MSFT,MSTR,MU,NFLX,NVDA,
+          NXPI,ODFL,ON,ORLY,PANW,PAYX,PCAR,PDD,PEP,PLTR,PYPL,QCOM,REGN,ROP,ROST,
+          SBUX,SMCI,SNPS,TEAM,TMUS,TSLA,TTD,TTWO,TXN,VRSK,VRTX,WBD,WDAY,XEL,ZS
+          """
+
           PROXY_SYMBOL = "SPY"
           EXCLUDED_FROM_POOL = {"SPY", "QQQ", "VOO", "DIA"}
           DEFENSIVE = {"JNJ", "UNH", "CVS", "HRL", "MCD", "WMT", "MO", "VPU", "XOM"}
 
-          # Require non-empty index fetches by default so silent empty NDX/DOW is caught
           REQUIRE_NDX100 = os.getenv("REQUIRE_NDX100", "true").lower() in {"1", "true", "yes"}
           REQUIRE_DOW30 = os.getenv("REQUIRE_DOW30", "true").lower() in {"1", "true", "yes"}
 
@@ -161,9 +170,9 @@ jobs:
               return sorted(set(found))
 
           def _extract_constituent_table_tickers(html_text, candidate_cols):
-              """Prefer tables that explicitly contain constituent columns (e.g. Ticker/Symbol + Company)."""
               tables = pd.read_html(StringIO(html_text))
               best = []
+              best_score = -1
               for t in tables:
                   cols_lower = {str(c).strip().lower(): c for c in t.columns}
                   has_company = any(k in cols_lower for k in ("company", "security", "name", "constituent"))
@@ -171,10 +180,11 @@ jobs:
                       if cand in cols_lower:
                           syms = [normalize_symbol(x) for x in t[cols_lower[cand]].dropna().tolist()]
                           syms = [s for s in syms if s and len(s) <= 6 and s.replace("-", "").isalnum()]
-                          score_len = len(syms) + (1000 if has_company else 0)
-                          best_len = len(best) + (1000 if getattr(best, "_has_company", False) else 0)
-                          if score_len > best_len:
-                              best = sorted(set(syms))
+                          uniq = sorted(set(syms))
+                          score = len(uniq) + (1000 if has_company else 0)
+                          if score > best_score:
+                              best_score = score
+                              best = uniq
               if best:
                   return best
               return _extract_tickers_from_tables(tables, candidate_cols)
@@ -255,7 +265,13 @@ jobs:
                   except Exception as exc:
                       print(f"Fallback Nasdaq-100 fetch failed ({url}): {exc}", flush=True)
 
-              return [], "failed"
+              static_syms = sorted(set(
+                  normalize_symbol(x)
+                  for x in NDX100_STATIC_FALLBACK.replace("\n", ",").split(",")
+                  if x.strip()
+              ))
+              print(f"Loaded {len(static_syms)} Nasdaq-100 tickers from static fallback.", flush=True)
+              return static_syms, "fallback:static"
 
           def build_universe():
               custom = [
