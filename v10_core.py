@@ -12,13 +12,14 @@ import requests
 import yfinance as yf
 
 # ============================================================
-# 1. SINGLE SOURCE OF TRUTH PARAMETERS (V1.1.3)
+# 1. SINGLE SOURCE OF TRUTH PARAMETERS (V1.1.3 + V10-SP500 ALIGNED)
 # ============================================================
 EXPECTED_HOLDINGS_COUNT = 35
 INITIAL_CAPITAL = 50000.0
 STRONG_INITIAL_BUDGET_PCT = 0.60
 MAX_SYMBOL_BUDGET_PCT = 1.00
 DISABLE_POSITION_CAPS = True
+MIN_ENTRY_NOTIONAL_USD = 500.0  # 防止现金被低价碎股/尾差占满槽位
 
 FEE_PER_SIDE_USD = 1.5
 SLIPPAGE_BPS = 10.0
@@ -569,7 +570,6 @@ def evaluate_daily_decision(
             "stop_status": stop_status, "close_based_ref_stop": close_ref_stop,
             "reason": f"盘中低点 {low:.2f} <= 已确认止损 {float(stop_confirmed):.2f}"
         }
-    # Strict priority: SELL_SIGNAL always beats PYRAMID
     if sell_sig:
         return {
             "ticker": symbol, "action": "EXIT_SELL_SIGNAL", "signal": None, "strong_signal": False,
@@ -607,8 +607,12 @@ def evaluate_daily_decision(
     }
 
 # ============================================================
-# 6. BACKTEST ENGINE (V1.1.3: STRICT TIMELINE & PER-TICKER EOT)
+# 6. BACKTEST ENGINE (V10-SP500 ALIGNED + STRICT TIMELINE & LEDGER)
 # ============================================================
+def _latest_close_at_or_before(df, date):
+    sub = df.loc[df.index <= date]
+    return float(sub.iloc[-1]["close"]) if not sub.empty else None
+
 def scan_signals_frame(data, regime, vix, start, end):
     start_ts, end_ts = pd.Timestamp(start), pd.Timestamp(end)
     rows = []
@@ -641,10 +645,14 @@ def scan_signals_frame(data, regime, vix, start, end):
 def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_CAPITAL, trading_calendar=None):
     start_ts, end_ts = pd.Timestamp(start), pd.Timestamp(end)
     signals = scan_signals_frame(data, regime, vix, start_ts, end_ts)
-    signal_map = (
-        {(r["ticker"], r["date"]): r for _, r in signals.sort_values(["date", "ticker"]).iterrows()}
-        if not signals.empty else {}
-    )
+
+    signal_map = {}
+    if not signals.empty:
+        sig_sorted = signals.sort_values(["date", "strong_signal", "adv_usd"], ascending=[True, False, False])
+        for _, r in sig_sorted.iterrows():
+            key = (r["ticker"], pd.Timestamp(r["date"]))
+            if key not in signal_map:
+                signal_map[key] = r
 
     cal = (
         pd.DatetimeIndex(trading_calendar).tz_localize(None).normalize().unique().sort_values()
@@ -653,14 +661,14 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
     )
     all_dates = [d for d in cal if start_ts <= d < end_ts]
     if not all_dates and data:
-        all_dates = sorted(set().union(*(set(x.index[(x.index >= start_ts) & (x.index < end_ts)]) for x in data.values())))
+        all_dates = sorted(set().union(*(
+            set(x.index[(x.index >= start_ts) & (x.index < end_ts)]) for x in data.values()
+        )))
 
-    # Last valid date per ticker inside [start_ts, end_ts) for early-delist/gap liquidation
-    last_bar_date_by_ticker = {}
-    for sym, x in data.items():
-        avail = x.index[(x.index >= start_ts) & (x.index < end_ts)]
-        if len(avail) > 0:
-            last_bar_date_by_ticker[sym] = avail[-1]
+    last_bar_date_by_ticker = {
+        sym: x.index[(x.index >= start_ts) & (x.index < end_ts)][-1]
+        for sym, x in data.items() if len(x.index[(x.index >= start_ts) & (x.index < end_ts)]) > 0
+    }
 
     cash = float(initial_capital)
     open_positions, fills, cycle_trades, equity_rows, eot_rows = [], [], [], [], []
@@ -726,17 +734,19 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
         })
 
     def compute_mtm(cur_cash, cur_date):
-        return cur_cash + sum(
-            float(data[p["ticker"]].loc[data[p["ticker"]].index <= cur_date].iloc[-1]["close"]) * p["shares"]
-            for p in open_positions if not data[p["ticker"]].loc[data[p["ticker"]].index <= cur_date].empty
-        )
+        total = cur_cash
+        for p in open_positions:
+            px = _latest_close_at_or_before(data[p["ticker"]], cur_date)
+            if px is not None:
+                total += px * p["shares"]
+        return total
 
     for date in all_dates:
         open_regime = get_regime_before_open(regime, date)
         close_regime = get_regime_at_close(regime, date)
-        pre_exec_equity = prev_eod_equity
+        budget_equity = max(prev_eod_equity, cash)
 
-        # STAGE 1: OPEN — Gap Stops first, then Pyramids, then Entries
+        # STAGE 1: OPEN — Gap Stops
         still_open = []
         for pos in open_positions:
             x = data.get(pos["ticker"])
@@ -754,6 +764,7 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
             still_open.append(pos)
         open_positions = still_open
 
+        # STAGE 2: OPEN — Pyramids
         for pos in open_positions:
             x = data.get(pos["ticker"])
             if x is None or date not in x.index:
@@ -772,7 +783,7 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
                 "stop": pos["stop"], "entry_atr": pos["atr_signal"],
                 "tranches_bought": pos["tranches_bought"], "last_add_date": pos["last_add_date"],
             }
-            acct_view = {"bar_open": float(x.loc[date]["open"]), "equity": pre_exec_equity, "cash": cash}
+            acct_view = {"bar_open": float(x.loc[date]["open"]), "equity": budget_equity, "cash": cash}
             dec = evaluate_daily_decision(
                 pos["ticker"], x.loc[prev_d], prev_reg, prev_vix,
                 holding_state=h_view, account_state=acct_view,
@@ -787,13 +798,15 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
                     "atr_signal": pos["atr_signal"], "stop": pos["stop"], "last_add_date": pos["last_add_date"],
                 },
                 {"signal": sig["signal"], "atr": float(sig["atr"])},
-                bar_open=float(x.loc[date]["open"]), equity=pre_exec_equity, cash=cash,
+                bar_open=float(x.loc[date]["open"]), equity=budget_equity, cash=cash,
                 day_regime=prev_reg, current_date=date, trading_calendar=cal
             )
             if pyr["status"] != "ELIGIBLE":
                 continue
             shares_add, exec_price = pyr["shares"], pyr["exec_price"]
             notional_add = shares_add * exec_price
+            if notional_add < MIN_ENTRY_NOTIONAL_USD:
+                continue
             fee_add = FEE_PER_SIDE_USD
             cash_delta = -(notional_add + fee_add)
             cash += cash_delta
@@ -806,7 +819,7 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
             pos["tranches_bought"] += 1
             pos["last_add_date"] = date.strftime("%Y-%m-%d")
             pos["atr_signal"] = float(sig["atr"])
-            pos["max_budget_pct_used"] = max(pos["max_budget_pct_used"], pos["budget_used_usd"] / max(pre_exec_equity, 1.0))
+            pos["max_budget_pct_used"] = max(pos["max_budget_pct_used"], pos["budget_used_usd"] / max(budget_equity, 1.0))
             pos["stop"] = pyr["new_stop"]
             record_fill(
                 pos, "PYRAMID", "", date, open_regime,
@@ -815,21 +828,19 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
                 0.0, fee_add, -fee_add, cash_delta
             )
 
+        # STAGE 3: OPEN — Entries
         candidates = []
         for symbol, x in data.items():
             if symbol in SIGNAL_EXCLUDED_FROM_POOL or date not in x.index:
                 continue
-            if (symbol, date) in stopped_same_day:
-                continue
-            if any(p["ticker"] == symbol for p in open_positions):
+            if (symbol, date) in stopped_same_day or any(p["ticker"] == symbol for p in open_positions):
                 continue
             prev_dates = x.index[(x.index >= start_ts) & (x.index < date)]
             if len(prev_dates) == 0:
                 continue
-            key = (symbol, prev_dates[-1])
-            if key not in signal_map:
+            sig = signal_map.get((symbol, prev_dates[-1]))
+            if sig is None:
                 continue
-            sig = signal_map[key]
             prio = 0 if sig["signal"] == "GAP_UP_PULLBACK" else 1
             candidates.append((prio, -float(sig["adv_usd"]), symbol, x, sig))
         candidates.sort(key=lambda z: (z[0], z[1], z[2]))
@@ -838,10 +849,12 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
             if len(open_positions) >= MAX_OPEN_POSITIONS or cash <= FEE_PER_SIDE_USD:
                 break
             bar = x.loc[date]
-            shares, exec_price = calculate_position_size(pre_exec_equity, cash, bar["open"])
+            shares, exec_price = calculate_position_size(budget_equity, cash, bar["open"])
             if shares <= 0:
                 continue
             notional = shares * exec_price
+            if notional < MIN_ENTRY_NOTIONAL_USD:
+                continue
             entry_fee = FEE_PER_SIDE_USD
             if notional + entry_fee > cash:
                 continue
@@ -855,7 +868,7 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
                 "position_id": pos_id, "ticker": symbol, "signal": sig["signal"],
                 "entry_date": date, "entry_regime": open_regime, "shares": shares,
                 "cost_basis_usd": notional, "total_bought_usd": notional, "budget_used_usd": notional,
-                "max_budget_pct_used": notional / max(pre_exec_equity, 1.0),
+                "max_budget_pct_used": notional / max(budget_equity, 1.0),
                 "entry_fees_usd": entry_fee, "realized_gross_pnl": 0.0,
                 "realized_exit_fees_usd": 0.0, "realized_net_pnl": 0.0, "exit_reasons": [],
                 "stop": calculate_initial_stop(exec_price, atr), "atr_signal": atr,
@@ -868,7 +881,7 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
                 shares, exec_price, exec_price, 0.0, entry_fee, -entry_fee, cash_delta
             )
 
-        # STAGE 2: INTRADAY — Non-gap intraday stop touch
+        # STAGE 4: INTRADAY — Stop touch
         still_open = []
         for pos in open_positions:
             x = data.get(pos["ticker"])
@@ -887,7 +900,7 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
             still_open.append(pos)
         open_positions = still_open
 
-        # STAGE 3: CLOSE — MA50 exits, early-delist/last-bar liquidation, EOD equity
+        # STAGE 5: CLOSE — MA50 exits & early-delist liquidation
         still_open = []
         for pos in open_positions:
             x = data.get(pos["ticker"])
@@ -918,7 +931,7 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
         prev_eod_equity = eod_mtm
         equity_rows.append({"date": date, "equity": eod_mtm, "cash": cash, "open_positions": len(open_positions)})
 
-    # Final END_OF_TEST liquidation for remaining open positions
+    # Final END_OF_TEST liquidation
     for pos in open_positions:
         x = data.get(pos["ticker"])
         if x is None:
