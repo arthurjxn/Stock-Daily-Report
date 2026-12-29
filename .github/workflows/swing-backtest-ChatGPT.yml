@@ -1,4 +1,4 @@
-name: Swing Strategy Historical Backtest V4 (Moomoo US)
+name: Swing Strategy Historical Backtest V5 (Moomoo US)
 
 on:
   workflow_dispatch:
@@ -60,7 +60,7 @@ jobs:
           warnings.filterwarnings("ignore")
 
           # ============================================================
-          # 1. CONFIGURATION (MOOMOO US, COMPOUNDING + TRAILING STOP)
+          # 1. CONFIGURATION (MOOMOO US, V5 TIGHTENED & STOP DIAGNOSTICS)
           # ============================================================
 
           OUT = Path("backtest_results")
@@ -74,7 +74,6 @@ jobs:
               raise ValueError("START_DATE must be earlier than END_DATE")
 
           INITIAL_CAPITAL = 50000.0
-          # Dynamic compounding position sizing (% of current total equity)
           ORDER_BUDGET_PCT = 0.20
           RISK_PCT = 0.02
 
@@ -82,12 +81,17 @@ jobs:
           FEE_PER_SIDE_USD = 1.5
           SLIPPAGE_BPS = 10.0
 
-          # Initial hard stop & Trailing Stop parameters (no fixed target cap)
-          STOP_ATR = 2.0
+          # Widened initial stop + Trailing Stop (no fixed target cap)
+          STOP_ATR = 2.5
           TRAIL_ACTIVATE_ATR = 2.0
           TRAIL_ATR = 2.5
 
+          # Buy-side quality tightening
+          ENABLE_OVERSOLD_REVERSAL = False
           MIN_ADV_USD = 2_000_000
+          BREAKOUT_MIN_ADV_USD = 20_000_000
+          BREAKOUT_MIN_RVOL = 1.5
+          HIGH_VOL_QTY_MULT = 0.5
           MAX_OPEN_POSITIONS = 10
 
           TICKERS = """
@@ -105,8 +109,11 @@ jobs:
 
           PROXY_SYMBOL = "SPY"
           LEVERAGED = {"RKLX", "POEL"}
+          HIGH_VOL_CAP = {
+              "RKLX", "POEL", "MSTR", "TSLA", "SOUN", "IREN", "OKLO",
+              "AEHR", "RKLB", "BE", "MRNA", "ONDS", "EVAX"
+          }
           DEFENSIVE = {"JNJ", "UNH", "CVS", "HRL", "MCD", "WMT", "MO", "VPU", "XOM"}
-          ETF = {"QQQ", "VOO", "VPU", "RKLX", "POEL"}
 
           # ============================================================
           # 2. DATA HELPERS
@@ -248,12 +255,15 @@ jobs:
 
               rvol = v / v.rolling(20).mean().shift(1).replace(0, np.nan)
               high20 = h.shift(1).rolling(20).max()
+              gap_pct = (o / prev.replace(0, np.nan) - 1.0) * 100.0
 
               out = pd.DataFrame(index=df.index)
               out["close"] = c
               out["open"] = o
               out["high"] = h
               out["low"] = l
+              out["prev_close"] = prev
+              out["gap_pct"] = gap_pct
               out["rsi"] = rsi
               out["atr"] = atr
               out["adx"] = adx
@@ -269,7 +279,6 @@ jobs:
               out["rvol"] = rvol
               out["high20"] = high20
               out["bull"] = (c > o) & (c >= c.shift(1))
-              out["below50_2"] = (c < ma50) & (c.shift(1) < ma50.shift(1))
               out["ma50dist"] = (c / ma50 - 1) * 100
               out["adv20"] = (c * v).rolling(20).mean()
 
@@ -281,6 +290,7 @@ jobs:
 
           def classify_buy_signal(symbol, z, regime_state, vix):
               price = float(z["close"])
+              adv_usd = float(z["adv20"])
               panic = pd.notna(vix) and float(vix) >= 30
               risk_off = regime_state == "RISK_OFF"
               defensive = symbol in DEFENSIVE
@@ -310,17 +320,19 @@ jobs:
                   return ("PULLBACK BUY", STOP_ATR, qty_factor)
 
               if (
-                  price > float(z["ma50"])
+                  adv_usd >= BREAKOUT_MIN_ADV_USD
+                  and price > float(z["ma50"])
                   and price > float(z["high20"])
-                  and float(z["rvol"]) >= 1.2
+                  and float(z["rvol"]) >= BREAKOUT_MIN_RVOL
                   and 20 <= float(z["adx"]) <= 40
-                  and float(z["rsi"]) <= 70
+                  and float(z["rsi"]) <= 68
                   and di_up
               ):
                   return ("BREAKOUT WATCH", STOP_ATR, qty_factor)
 
               if (
-                  float(z["rsi"]) < 28
+                  ENABLE_OVERSOLD_REVERSAL
+                  and float(z["rsi"]) < 28
                   and float(z["hist"]) > float(z["hist_prev"])
                   and bool(z["bull"])
                   and trend_ok
@@ -355,6 +367,10 @@ jobs:
               state.loc[up] = "UPTREND"
               state.loc[down] = "RISK_OFF"
               return state
+
+          def get_regime_at(regime, date):
+              prior = regime.loc[regime.index <= date]
+              return prior.iloc[-1] if not prior.empty else "UNKNOWN"
 
           def main():
               print(
@@ -396,7 +412,6 @@ jobs:
 
               pd.DataFrame(download_status).to_csv(OUT / "download_status.csv", index=False)
 
-              # US Proxy
               try:
                   proxy_df = fetch_history(PROXY_SYMBOL, DOWNLOAD_START, END)
                   regime = make_regime(proxy_df)
@@ -405,7 +420,6 @@ jobs:
                   errors.append({"ticker": f"PROXY:{PROXY_SYMBOL}", "error": str(exc)})
                   raise RuntimeError(f"US proxy {PROXY_SYMBOL} unavailable: {exc}")
 
-              # VIX
               try:
                   vix_df = fetch_history("^VIX", DOWNLOAD_START, END)
                   vix = vix_df["Close"]
@@ -425,10 +439,9 @@ jobs:
               for symbol, x in data.items():
                   dates = x.index[(x.index >= START) & (x.index < END)]
                   for date in dates:
-                      prior_regime = regime.loc[regime.index <= date]
-                      if prior_regime.empty:
+                      state = get_regime_at(regime, date)
+                      if state == "UNKNOWN":
                           continue
-                      state = prior_regime.iloc[-1]
 
                       prior_vix = vix.loc[vix.index <= date] if not vix.empty else pd.Series(dtype=float)
                       vix_value = prior_vix.iloc[-1] if not prior_vix.empty else np.nan
@@ -462,7 +475,7 @@ jobs:
                   signals["date"] = pd.to_datetime(signals["date"])
               signals.to_csv(OUT / "signals.csv", index=False)
 
-              # Accuracy
+              # Signal forward accuracy
               accuracy_rows = []
               for _, sig in signals.iterrows():
                   symbol = sig["ticker"]
@@ -492,7 +505,7 @@ jobs:
               accuracy = pd.DataFrame(accuracy_rows)
               accuracy.to_csv(OUT / "signal_accuracy.csv", index=False)
 
-              # Portfolio simulation (Compounding + Trailing Stop + Moomoo fixed fee)
+              # Portfolio simulation
               trades = []
               equity_rows = []
 
@@ -513,7 +526,9 @@ jobs:
                   return float(available.iloc[-1]["close"]) * pos["shares"]
 
               for date in all_dates:
+                  day_regime = get_regime_at(regime, date)
                   still_open = []
+
                   for pos in open_positions:
                       x = data[pos["ticker"]]
                       if date not in x.index:
@@ -526,8 +541,8 @@ jobs:
                       bar_high = float(bar["high"])
                       bar_low = float(bar["low"])
                       bar_close = float(bar["close"])
+                      gap_pct = float(bar["gap_pct"]) if pd.notna(bar["gap_pct"]) else 0.0
 
-                      # Update peak price & activate trailing stop
                       if bar_high > pos["highest_price"]:
                           pos["highest_price"] = bar_high
 
@@ -568,11 +583,14 @@ jobs:
                       fees_usd = pos["entry_fee_usd"] + FEE_PER_SIDE_USD
                       pnl_usd = gross_usd - fees_usd
 
-                      # Exact cash accounting: add net sale proceeds only
                       cash += (exit_price * pos["shares"]) - FEE_PER_SIDE_USD
                       trades.append({
                           **pos,
                           "exit_date": date,
+                          "exit_regime": day_regime,
+                          "exit_gap_pct": gap_pct,
+                          "exit_is_gap_5pct": abs(gap_pct) >= 5.0,
+                          "exit_is_gap_8pct": abs(gap_pct) >= 8.0,
                           "exit_price": exit_price,
                           "exit_reason": reason,
                           "gross_pnl_usd": gross_usd,
@@ -628,9 +646,9 @@ jobs:
 
                       entry = entry_raw * (1 + SLIPPAGE_BPS / 10000)
                       regime_mult = float(sig["qty_factor"])
+                      vol_mult = HIGH_VOL_QTY_MULT if symbol in HIGH_VOL_CAP else 1.0
 
-                      # Dynamic compounding budget based on current total equity
-                      order_budget = mtm * ORDER_BUDGET_PCT
+                      order_budget = mtm * ORDER_BUDGET_PCT * vol_mult
                       risk_cash = order_budget * RISK_PCT * regime_mult
                       risk_shares = int(risk_cash // (STOP_ATR * atr))
                       budget_shares = int((order_budget * regime_mult) // entry)
@@ -652,6 +670,8 @@ jobs:
                           "signal": sig["signal"],
                           "signal_date": signal_date,
                           "entry_date": date,
+                          "entry_regime": day_regime,
+                          "is_high_vol_capped": symbol in HIGH_VOL_CAP,
                           "entry": entry,
                           "shares": shares,
                           "notional_usd": notional_usd,
@@ -661,18 +681,19 @@ jobs:
                           "trailing_active": False,
                           "atr_signal": atr,
                           "days": 0,
-                          "qty_factor": regime_mult
+                          "qty_factor": regime_mult * vol_mult
                       })
 
-              # End-of-test liquidation for reporting
+              # End-of-test liquidation
               for pos in open_positions:
                   x = data[pos["ticker"]]
                   available = x.loc[x.index < END]
                   if available.empty:
                       continue
                   last_date = available.index[-1]
-                  last_close = float(available.iloc[-1]["close"])
-                  exit_price = last_close * (1 - SLIPPAGE_BPS / 10000)
+                  last_bar = available.iloc[-1]
+                  gap_pct = float(last_bar["gap_pct"]) if pd.notna(last_bar["gap_pct"]) else 0.0
+                  exit_price = float(last_bar["close"]) * (1 - SLIPPAGE_BPS / 10000)
                   gross_usd = (exit_price - pos["entry"]) * pos["shares"]
                   fees_usd = pos["entry_fee_usd"] + FEE_PER_SIDE_USD
                   pnl_usd = gross_usd - fees_usd
@@ -681,6 +702,10 @@ jobs:
                   trades.append({
                       **pos,
                       "exit_date": last_date,
+                      "exit_regime": get_regime_at(regime, last_date),
+                      "exit_gap_pct": gap_pct,
+                      "exit_is_gap_5pct": abs(gap_pct) >= 5.0,
+                      "exit_is_gap_8pct": abs(gap_pct) >= 8.0,
                       "exit_price": exit_price,
                       "exit_reason": "END_OF_TEST",
                       "gross_pnl_usd": gross_usd,
@@ -696,6 +721,28 @@ jobs:
 
               trade_df = pd.DataFrame(trades)
               trade_df.to_csv(OUT / "trade_history.csv", index=False)
+
+              # STOP diagnostics
+              if not trade_df.empty:
+                  stop_df = trade_df[trade_df["exit_reason"] == "STOP"].copy()
+                  stop_df.to_csv(OUT / "stop_diagnostics.csv", index=False)
+                  if not stop_df.empty:
+                      stop_summary = (
+                          stop_df.groupby(["exit_regime", "exit_is_gap_5pct", "exit_is_gap_8pct"])
+                          .agg(
+                              stop_trades=("net_pnl", "count"),
+                              avg_gap_pct=("exit_gap_pct", "mean"),
+                              avg_return_pct=("return_pct", "mean"),
+                              net_pnl_usd=("net_pnl", "sum")
+                          )
+                          .reset_index()
+                      )
+                  else:
+                      stop_summary = pd.DataFrame()
+              else:
+                  pd.DataFrame().to_csv(OUT / "stop_diagnostics.csv", index=False)
+                  stop_summary = pd.DataFrame()
+              stop_summary.to_csv(OUT / "stop_by_regime_and_gap.csv", index=False)
 
               equity = pd.DataFrame(equity_rows)
               if not equity.empty:
@@ -785,14 +832,29 @@ jobs:
                   annualized_return = np.nan
                   sharpe = np.nan
 
+              stop_count = int((trade_df["exit_reason"] == "STOP").sum()) if not trade_df.empty else 0
+              stop_risk_off_pct = (
+                  float((trade_df.loc[trade_df["exit_reason"] == "STOP", "exit_regime"] == "RISK_OFF").mean() * 100)
+                  if stop_count > 0 else np.nan
+              )
+              stop_gap5_pct = (
+                  float(trade_df.loc[trade_df["exit_reason"] == "STOP", "exit_is_gap_5pct"].mean() * 100)
+                  if stop_count > 0 else np.nan
+              )
+
               summary_row = {
                   "start_date": str(START.date()),
                   "end_date_inclusive": str(END_INPUT.date()),
                   "initial_capital_usd": INITIAL_CAPITAL,
                   "order_budget_pct": ORDER_BUDGET_PCT,
                   "fee_per_side_usd": FEE_PER_SIDE_USD,
+                  "stop_atr": STOP_ATR,
                   "trail_activate_atr": TRAIL_ACTIVATE_ATR,
                   "trail_atr": TRAIL_ATR,
+                  "enable_oversold_reversal": ENABLE_OVERSOLD_REVERSAL,
+                  "breakout_min_adv_usd": BREAKOUT_MIN_ADV_USD,
+                  "breakout_min_rvol": BREAKOUT_MIN_RVOL,
+                  "high_vol_qty_mult": HIGH_VOL_QTY_MULT,
                   "max_hold_days": "NONE",
                   "final_equity_usd": float(equity["equity"].iloc[-1]) if not equity.empty else np.nan,
                   "total_return_pct": total_return,
@@ -800,6 +862,9 @@ jobs:
                   "max_drawdown_pct": max_dd,
                   "sharpe_daily_252": sharpe,
                   "closed_trades": len(trade_df),
+                  "stop_trades": stop_count,
+                  "stop_in_risk_off_pct": stop_risk_off_pct,
+                  "stop_gap_5pct_share": stop_gap5_pct,
                   "win_rate_pct": float((trade_df["net_pnl"] > 0).mean() * 100) if not trade_df.empty else np.nan,
                   "total_net_pnl_usd": float(trade_df["net_pnl"].sum()) if not trade_df.empty else 0.0,
                   "total_fees_usd": float(trade_df["fees_usd"].sum()) if not trade_df.empty else 0.0,
@@ -814,7 +879,7 @@ jobs:
                   plt.figure(figsize=(11, 5))
                   plt.plot(equity["date"], equity["equity"], label="Strategy equity")
                   plt.axhline(INITIAL_CAPITAL, linestyle="--", label="Initial capital")
-                  plt.title("Swing Strategy Backtest Equity Curve V4 (Moomoo US, Trailing + Compounding)")
+                  plt.title("Swing Strategy Backtest Equity Curve V5 (Moomoo US)")
                   plt.xlabel("Date")
                   plt.ylabel("Equity (USD)")
                   plt.legend()
@@ -831,49 +896,7 @@ jobs:
                   plt.savefig(OUT / "drawdown.png", dpi=140)
                   plt.close()
 
-              final_equity = f"${equity['equity'].iloc[-1]:,.2f}" if not equity.empty else "N/A"
-              total_return_text = f"{total_return:.2f}%" if pd.notna(total_return) else "N/A"
-              max_dd_text = f"{max_dd:.2f}%" if pd.notna(max_dd) else "N/A"
-              annualized_text = f"{annualized_return:.2f}%" if pd.notna(annualized_return) else "N/A"
-              sharpe_text = f"{sharpe:.3f}" if pd.notna(sharpe) else "N/A"
-
-              report = f"""
-              <html>
-              <head>
-              <meta name="viewport" content="width=device-width, initial-scale=1">
-              <style>
-              body {{ font-family: Arial, sans-serif; margin: 18px; color: #222; }}
-              table {{ border-collapse: collapse; width: 100%; font-size: 13px; margin-bottom: 20px; }}
-              td, th {{ border: 1px solid #ddd; padding: 7px; text-align: left; }}
-              th {{ background: #f2f2f2; }}
-              </style>
-              </head>
-              <body>
-              <h1>Swing Strategy Historical Backtest V4 (Moomoo US)</h1>
-              <p>Period: {START.date()} to {END_INPUT.date()} (inclusive) | Fee: ${FEE_PER_SIDE_USD}/side | Budget: {ORDER_BUDGET_PCT*100:.0f}% Equity | Trailing Stop: +{TRAIL_ACTIVATE_ATR} ATR activate, {TRAIL_ATR} ATR trail</p>
-              <h2>Portfolio simulation</h2>
-              <p>
-              Initial capital: ${INITIAL_CAPITAL:,.2f}<br>
-              Final equity: {final_equity}<br>
-              Total return: {total_return_text}<br>
-              Annualized return: {annualized_text}<br>
-              Max drawdown: {max_dd_text}<br>
-              Daily Sharpe (252): {sharpe_text}<br>
-              Closed trades: {len(trade_df)}
-              </p>
-              <h2>Strategy by signal</h2>
-              {by_signal.to_html(index=False) if not by_signal.empty else '<p>No closed trades.</p>'}
-              <h2>Strategy by exit reason</h2>
-              {by_exit.to_html(index=False) if not by_exit.empty else '<p>No closed trades.</p>'}
-              <h2>Benchmarks</h2>
-              {benchmark_df.to_html(index=False) if not benchmark_df.empty else '<p>No benchmark data.</p>'}
-              <h2>Summary</h2>
-              {summary_df.to_html(index=False)}
-              </body>
-              </html>
-              """
-              (OUT / "backtest_report.html").write_text(report, encoding="utf-8")
-              print("BACKTEST V4 (MOOMOO US) COMPLETE", flush=True)
+              print("BACKTEST V5 (MOOMOO US) COMPLETE", flush=True)
 
           try:
               main()
@@ -888,7 +911,7 @@ jobs:
         run: |
           if [ -f backtest_results/summary.csv ]; then
             {
-              echo "### Backtest V4 Summary (Moomoo US)"
+              echo "### Backtest V5 Summary (Moomoo US)"
               python - <<'PY'
           import pandas as pd
           df = pd.read_csv("backtest_results/summary.csv")
@@ -907,7 +930,7 @@ jobs:
       - name: Upload backtest results
         uses: actions/upload-artifact@v4
         with:
-          name: swing-backtest-v4-moomoo-results
+          name: swing-backtest-v5-moomoo-results
           path: backtest_results/
           if-no-files-found: warn
           retention-days: 90
