@@ -1,4 +1,4 @@
-name: Swing Strategy Historical Backtest V10-SP500-DJIA-NDX (Moomoo US)
+name: Swing V10 Backtest
 
 on:
   workflow_dispatch:
@@ -6,13 +6,23 @@ on:
       start_date:
         description: "Backtest start date (YYYY-MM-DD)"
         required: true
-        default: "2018-01-01"
-        type: string
+        default: "2025-01-01"
       end_date:
         description: "Backtest end date (YYYY-MM-DD)"
         required: true
         default: "2026-12-29"
-        type: string
+      initial_capital:
+        description: "Initial capital in USD"
+        required: true
+        default: "50000"
+      full_universe:
+        description: "Use full universe (true/false)"
+        required: true
+        default: "false"
+      tickers:
+        description: "Comma-separated tickers when full_universe=false"
+        required: false
+        default: "AAPL,MSFT,NVDA,GOOG,UNH,MCD,TSLA,META,AMZN,AMD"
 
 permissions:
   contents: read
@@ -20,98 +30,141 @@ permissions:
 jobs:
   backtest:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -U pip && pip install yfinance pandas numpy matplotlib requests lxml
-      - env:
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy pandas requests yfinance lxml html5lib pandas-market-calendars
+
+      - name: Run V1.1.3 Backtest & Formal Performance Audit
+        env:
           START_DATE: ${{ inputs.start_date }}
           END_DATE: ${{ inputs.end_date }}
-          PYTHONUNBUFFERED: "1"
+          INITIAL_CAPITAL: ${{ inputs.initial_capital }}
+          FULL_UNIVERSE: ${{ inputs.full_universe }}
+          TICKERS: ${{ inputs.tickers }}
         run: |
-          python -u - <<'PY'
+          python - <<'PY'
+          import json
           import os
           from pathlib import Path
+          import numpy as np
           import pandas as pd
-          import matplotlib
-          matplotlib.use("Agg")
-          import matplotlib.pyplot as plt
           import v10_core as core
 
-          OUT = Path("backtest_results")
-          OUT.mkdir(exist_ok=True)
-          start = pd.Timestamp(os.getenv("START_DATE", "2018-01-01"))
-          end_inc = pd.Timestamp(os.getenv("END_DATE", "2026-12-29"))
-          end_excl = end_inc + pd.Timedelta(days=1)
-          dl_start = start - pd.Timedelta(days=420)
+          out = Path("backtest_results")
+          out.mkdir(parents=True, exist_ok=True)
 
-          symbols, _ = core.build_universe(out_dir=OUT, require_dow=True, require_ndx=True)
-          data, errors, status = {}, [], []
-          for i, sym in enumerate(symbols, 1):
+          start_ts = pd.Timestamp(os.environ["START_DATE"]).normalize()
+          end_excl = pd.Timestamp(os.environ["END_DATE"]).normalize() + pd.Timedelta(days=1)
+          init_cap = float(os.environ["INITIAL_CAPITAL"])
+          full_univ = os.environ["FULL_UNIVERSE"].strip().lower() == "true"
+
+          dl_start = start_ts - pd.Timedelta(days=420)
+          cal = core.get_nyse_trading_calendar(dl_start, end_excl - pd.Timedelta(days=1))
+
+          if full_univ:
+              tickers, _, _ = core.build_universe(out_dir=out, require_dow=True, require_ndx=True)
+          else:
+              tickers = [core.normalize_symbol(t) for t in os.environ["TICKERS"].split(",") if t.strip()]
+
+          data, errors = {}, []
+          for sym in tickers:
               try:
                   raw = core.fetch_history(sym, dl_start, end_excl)
                   if len(raw) < 220:
-                      msg = f"INSUFFICIENT_HISTORY: {len(raw)}"
-                      errors.append({"ticker": sym, "error": msg})
-                      status.append({"ticker": sym, "status": "SKIPPED", "rows": len(raw)})
+                      errors.append({"ticker": sym, "reason": f"INSUFFICIENT_WARMUP({len(raw)})"})
                       continue
                   data[sym] = core.indicators(raw)
-                  status.append({"ticker": sym, "status": "OK", "rows": len(raw)})
               except Exception as exc:
-                  errors.append({"ticker": sym, "error": str(exc)})
-                  status.append({"ticker": sym, "status": "FAILED", "rows": 0})
+                  errors.append({"ticker": sym, "reason": str(exc)})
 
           proxy = core.fetch_history(core.PROXY_SYMBOL, dl_start, end_excl)
           regime = core.make_regime(proxy)
           try:
               vix = core.fetch_history("^VIX", dl_start, end_excl)["Close"]
-          except Exception:
+          except Exception as exc:
               vix = pd.Series(dtype=float)
+              errors.append({"ticker": "^VIX", "reason": str(exc)})
 
-          signals, fills, trades, equity, _ = core.run_backtest_engine(data, regime, vix, start, end_excl)
-          signals.to_csv(OUT / "signals.csv", index=False)
-          fills.to_csv(OUT / "order_fills.csv", index=False)
-          trades.to_csv(OUT / "trade_history.csv", index=False)
-          pd.DataFrame(errors).to_csv(OUT / "data_errors.csv", index=False)
-          pd.DataFrame(status).to_csv(OUT / "download_status.csv", index=False)
+          pd.DataFrame(errors, columns=["ticker", "reason"]).to_csv(out / "data_errors.csv", index=False)
 
-          if not equity.empty:
-              equity["peak"] = equity["equity"].cummax()
-              equity["drawdown_pct"] = (equity["equity"] / equity["peak"] - 1.0) * 100.0
-              equity.to_csv(OUT / "equity_curve.csv", index=False)
-              final_eq = float(equity["equity"].iloc[-1])
-              tot_ret = (final_eq / core.INITIAL_CAPITAL - 1.0) * 100.0
-              mdd = float(equity["drawdown_pct"].min())
-              dr = equity["equity"].pct_change().dropna()
-              years = max(1.0, (equity["date"].iloc[-1] - equity["date"].iloc[0]).days / 365.25)
-              cagr = ((final_eq / core.INITIAL_CAPITAL) ** (1.0 / years) - 1.0) * 100.0
-              sharpe = float(dr.mean() / dr.std() * (252 ** 0.5)) if len(dr) > 1 and dr.std() > 0 else float("nan")
+          signals, fills_df, trades_df, equity_df, eot_df, recon = core.run_backtest_engine(
+              data, regime, vix, start_ts, end_excl, initial_capital=init_cap, trading_calendar=cal
+          )
+
+          signals.to_csv(out / "signals.csv", index=False)
+          fills_df.to_csv(out / "fills.csv", index=False)
+          trades_df.to_csv(out / "trade_history.csv", index=False)
+          eot_df.to_csv(out / "end_of_test_liquidation.csv", index=False)
+          (out / "reconciliation.json").write_text(json.dumps(recon, indent=2), encoding="utf-8")
+
+          # Filter equity strictly to formal performance window [start_ts, end_excl)
+          if not equity_df.empty:
+              eq = equity_df.copy()
+              eq["date"] = pd.to_datetime(eq["date"])
+              eq_perf = eq[(eq["date"] >= start_ts) & (eq["date"] < end_excl)].sort_values("date").reset_index(drop=True)
           else:
-              final_eq = tot_ret = mdd = cagr = sharpe = float("nan")
+              eq_perf = pd.DataFrame(columns=["date", "equity", "cash", "open_positions"])
+          eq_perf.to_csv(out / "equity_curve.csv", index=False)
 
-          pd.DataFrame([{
-              "start_date": str(start.date()), "end_date_inclusive": str(end_inc.date()),
-              "final_equity_usd": final_eq, "total_return_pct": tot_ret,
-              "annualized_return_pct": cagr, "max_drawdown_pct": mdd,
-              "sharpe_daily_252": sharpe, "closed_cycles": len(trades),
-              "total_fills": len(fills), "data_error_count": len(errors),
-              "successful_tickers": sum(1 for x in status if x["status"] == "OK"),
-          }]).to_csv(OUT / "summary.csv", index=False)
+          # Formal KPIs
+          if len(eq_perf) >= 2:
+              start_eq = float(eq_perf["equity"].iloc[0])
+              end_eq = float(eq_perf["equity"].iloc[-1])
+              total_ret_pct = (end_eq / max(start_eq, 1e-9) - 1.0) * 100.0
+              years = max((eq_perf["date"].iloc[-1] - eq_perf["date"].iloc[0]).days / 365.25, 1.0 / 365.25)
+              cagr_pct = ((end_eq / max(start_eq, 1e-9)) ** (1.0 / years) - 1.0) * 100.0
+              rets = eq_perf["equity"].pct_change().dropna()
+              sharpe = float((rets.mean() / rets.std()) * np.sqrt(252)) if (len(rets) > 1 and rets.std() > 0) else 0.0
+              roll_max = eq_perf["equity"].cummax()
+              mdd_pct = float(((eq_perf["equity"] / roll_max) - 1.0).min() * 100.0)
+          else:
+              start_eq = end_eq = init_cap
+              total_ret_pct = cagr_pct = sharpe = mdd_pct = 0.0
 
-          if not equity.empty:
-              plt.figure(figsize=(11, 5))
-              plt.plot(equity["date"], equity["equity"], label="Strategy equity")
-              plt.title("V10-SP500-DJIA-NDX Equity Curve")
-              plt.legend()
-              plt.tight_layout()
-              plt.savefig(OUT / "equity_curve.png", dpi=140)
-              plt.close()
+          summary = pd.DataFrame([{
+              "start_date": start_ts.strftime("%Y-%m-%d"),
+              "end_date": (end_excl - pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
+              "initial_capital": init_cap,
+              "start_equity_perf": start_eq,
+              "end_equity_perf": end_eq,
+              "total_return_pct": total_ret_pct,
+              "cagr_pct": cagr_pct,
+              "sharpe": sharpe,
+              "max_drawdown_pct": mdd_pct,
+              "closed_cycles": int(len(trades_df)),
+              "reconciled": bool(recon["reconciled"]),
+              "portfolio_cash_recon_diff": recon["portfolio_cash_recon_diff"],
+          }])
+          summary.to_csv(out / "summary.csv", index=False)
+
+          # Always emit structurally valid CSVs even when trades_df is empty
+          if trades_df is not None and not trades_df.empty and "signal" in trades_df.columns:
+              by_sig = trades_df.groupby("signal", dropna=False).apply(core.summarize_trades).reset_index()
+          else:
+              by_sig = pd.DataFrame(columns=["signal"] + core.SUMMARY_STATS_COLS)
+          by_sig.to_csv(out / "strategy_by_signal.csv", index=False)
+
+          if trades_df is not None and not trades_df.empty and "exit_reason" in trades_df.columns:
+              by_exit = trades_df.groupby("exit_reason", dropna=False).apply(core.summarize_trades).reset_index()
+          else:
+              by_exit = pd.DataFrame(columns=["exit_reason"] + core.SUMMARY_STATS_COLS)
+          by_exit.to_csv(out / "strategy_by_exit_reason.csv", index=False)
+
+          if not recon["reconciled"]:
+              raise SystemExit(f"Ledger reconciliation failed: {recon}")
           PY
-      - uses: actions/upload-artifact@v4
+
+      - name: Upload Backtest Artifacts
+        uses: actions/upload-artifact@v4
         with:
-          name: swing-backtest-v10-sp500-djia-ndx-moomoo-results
+          name: swing-v10-backtest-results
           path: backtest_results/
-          retention-days: 90
