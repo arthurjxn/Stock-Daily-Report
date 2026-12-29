@@ -744,8 +744,9 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
             gap_pct = float(bar["gap_pct"]) if pd.notna(bar["gap_pct"]) else 0.0
 
             if bar_low <= pos["stop"]:
+                stop_raw_price = compute_gap_stop_raw_price(bar["open"], pos["stop"])
                 close_position_tranche(
-                    pos, pos["shares"], pos["stop"], date, day_regime, gap_pct, "STOP", "EXIT"
+                    pos, pos["shares"], stop_raw_price, date, day_regime, gap_pct, "STOP", "EXIT"
                 )
                 finalize_cycle(pos, date, day_regime, gap_pct)
                 continue
