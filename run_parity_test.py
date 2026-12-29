@@ -15,7 +15,9 @@ class DailyExecutionAdapter:
     def run(self, data, regime, vix, start_ts, end_ts, cal):
         all_dates = [d for d in cal if start_ts <= d < end_ts]
         if not all_dates and data:
-            all_dates = sorted(set().union(*(set(x.index[(x.index >= start_ts) & (x.index < end_ts)]) for x in data.values())))
+            all_dates = sorted(set().union(*(
+                set(x.index[(x.index >= start_ts) & (x.index < end_ts)]) for x in data.values()
+            )))
         last_bar_date_by_ticker = {
             sym: x.index[(x.index >= start_ts) & (x.index < end_ts)][-1]
             for sym, x in data.items() if len(x.index[(x.index >= start_ts) & (x.index < end_ts)]) > 0
@@ -26,7 +28,7 @@ class DailyExecutionAdapter:
         for date in all_dates:
             open_regime = core.get_regime_before_open(regime, date)
             close_regime = core.get_regime_at_close(regime, date)
-            pre_exec_equity = prev_eod_equity
+            budget_equity = max(prev_eod_equity, self.cash)
 
             # 1. OPEN: Gap Stops
             still_open = []
@@ -72,7 +74,7 @@ class DailyExecutionAdapter:
                     "stop": pos["stop"], "entry_atr": pos["atr_signal"],
                     "tranches_bought": pos["tranches_bought"], "last_add_date": pos["last_add_date"],
                 }
-                acct_view = {"bar_open": float(x.loc[date]["open"]), "equity": pre_exec_equity, "cash": self.cash}
+                acct_view = {"bar_open": float(x.loc[date]["open"]), "equity": budget_equity, "cash": self.cash}
                 dec = core.evaluate_daily_decision(
                     pos["ticker"], x.loc[prev_d], prev_reg, prev_vix,
                     holding_state=h_view, account_state=acct_view,
@@ -86,12 +88,14 @@ class DailyExecutionAdapter:
                             "atr_signal": pos["atr_signal"], "stop": pos["stop"], "last_add_date": pos["last_add_date"]
                         },
                         {"signal": dec["signal"], "atr": float(x.loc[prev_d]["atr"])},
-                        bar_open=float(x.loc[date]["open"]), equity=pre_exec_equity, cash=self.cash,
+                        bar_open=float(x.loc[date]["open"]), equity=budget_equity, cash=self.cash,
                         day_regime=prev_reg, current_date=date, trading_calendar=cal
                     )
                     if pyr["status"] == "ELIGIBLE":
                         sh_add, exec_px = pyr["shares"], pyr["exec_price"]
                         notional = sh_add * exec_px
+                        if notional < core.MIN_ENTRY_NOTIONAL_USD:
+                            continue
                         fee = core.FEE_PER_SIDE_USD
                         self.cash -= notional + fee
                         pos["shares"] += sh_add
@@ -130,10 +134,12 @@ class DailyExecutionAdapter:
             for _, _, sym, dec, prev_d in cands:
                 if len(self.positions) >= core.MAX_OPEN_POSITIONS or self.cash <= core.FEE_PER_SIDE_USD:
                     break
-                shares, exec_px = core.calculate_position_size(pre_exec_equity, self.cash, float(data[sym].loc[date]["open"]))
+                shares, exec_px = core.calculate_position_size(budget_equity, self.cash, float(data[sym].loc[date]["open"]))
                 notional = shares * exec_px
+                if shares <= 0 or notional < core.MIN_ENTRY_NOTIONAL_USD:
+                    continue
                 fee = core.FEE_PER_SIDE_USD
-                if shares > 0 and notional + fee <= self.cash:
+                if notional + fee <= self.cash:
                     self.cash -= notional + fee
                     self.pos_seq += 1
                     pid = f"POS-{self.pos_seq:05d}"
@@ -286,7 +292,7 @@ def run_synthetic_boundary_tests():
 
     def mk_df(opens, highs, lows, closes, gap_up_pb=False):
         n = len(dates)
-        df = pd.DataFrame({
+        return pd.DataFrame({
             "close": closes, "open": opens, "high": highs, "low": lows,
             "prev_close": pd.Series(closes).shift(1).fillna(closes[0]),
             "gap_pct": [0.0] * n, "rsi": [55.0] * n, "atr": [2.0] * n, "atr_pct": [2.0] * n,
@@ -296,23 +302,15 @@ def run_synthetic_boundary_tests():
             "high20": [99.0] * n, "close_pos": [0.8] * n, "bull": [True] * n,
             "adv20": [50_000_000.0] * n, "gap_up_pullback": [gap_up_pb] * n,
         }, index=dates)
-        return df
 
-    # 1. Gap down below stop -> exit at open gap stop
     df_gap = mk_df([100, 100, 88, 90, 91, 92], [102, 102, 90, 92, 93, 94], [98, 99, 85, 88, 89, 90], [101, 101, 89, 91, 92, 93], gap_up_pb=True)
-    # 2. Intraday stop touch -> exit at stop with slippage
     df_intra = mk_df([100, 100, 100, 100, 100, 100], [102, 102, 102, 102, 102, 102], [99, 99, 94, 98, 98, 98], [101, 101, 99, 101, 101, 101], gap_up_pb=True)
-    # 3. MA50 sell signal at close -> exit at close
     df_sell = mk_df([100, 100, 100, 100, 100, 100], [102, 102, 102, 102, 102, 102], [99, 99, 99, 99, 99, 99], [101, 101, 90, 91, 92, 93], gap_up_pb=True)
     df_sell["ma50_up"] = False
-    # 4. T sell signal -> T+1 no pyramid
     df_sell_pyr = mk_df([100, 100, 100, 100, 100, 100], [102, 102, 102, 102, 102, 102], [99, 99, 99, 99, 99, 99], [101, 101, 90, 101, 101, 101], gap_up_pb=True)
     df_sell_pyr.loc[dates[2], "ma50_up"] = False
-    # 5. Stopped same day -> no re-entry same day
     df_stop_re = mk_df([100, 100, 88, 100, 100, 100], [102, 102, 90, 102, 102, 102], [99, 99, 85, 99, 99, 99], [101, 101, 89, 101, 101, 101], gap_up_pb=True)
-    # 6. Missing trading day -> no future leak
-    df_miss = mk_df([100, 100, 100, 100, 100, 100], [102, 102, 102, 102, 102, 102], [99, 99, 99, 99, 99, 99], [101, 101, 101, 101, 101, 101], gap_up_pb=True)
-    df_miss = df_miss.drop(dates[2])
+    df_miss = mk_df([100, 100, 100, 100, 100, 100], [102, 102, 102, 102, 102, 102], [99, 99, 99, 99, 99, 99], [101, 101, 101, 101, 101, 101], gap_up_pb=True).drop(dates[2])
 
     synth_data = {
         "GAP": df_gap, "INTRA": df_intra, "SELL": df_sell,
@@ -332,7 +330,6 @@ def run_synthetic_boundary_tests():
     sellp_pyr = bt_fills[(bt_fills["ticker"] == "SELLP") & (bt_fills["date"] == dates[3]) & (bt_fills["action"] == "PYRAMID")]
     assert sellp_pyr.empty, "Pyramided after prior-day SELL_SIGNAL"
 
-    # Independent check: SELL_SIGNAL strictly beats PYRAMID in evaluate_daily_decision
     dec_conflict = core.evaluate_daily_decision(
         "SELL", df_sell.loc[dates[2]], "UPTREND", 15.0,
         holding_state={"qty": 10, "cost": 100.0, "stop": 80.0, "entry_atr": 2.0, "tranches_bought": 1, "last_add_date": dates[0].strftime("%Y-%m-%d")},
