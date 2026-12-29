@@ -1,9 +1,16 @@
-name: Swing V10-SP500-DJIA-NDX Daily Report (Gmail)
+name: Swing V10 Daily Report
 
 on:
-  schedule:
-    - cron: "0 13 * * 1-5"   # 21:00 SGT (UTC+8)
   workflow_dispatch:
+    inputs:
+      holdings_path:
+        description: "Path to holdings state JSON"
+        required: true
+        default: "holdings_state.json"
+      lookback_days:
+        description: "Calendar lookback days for indicators"
+        required: true
+        default: "420"
 
 permissions:
   contents: read
@@ -11,168 +18,181 @@ permissions:
 jobs:
   daily-report:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install -U pip && pip install yfinance pandas numpy requests lxml
-      - env:
-          PYTHONUNBUFFERED: "1"
-          GMAIL_USER: ${{ secrets.GMAIL_USER }}
-          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
-          REPORT_TO_EMAIL: ${{ secrets.REPORT_TO_EMAIL }}
+
+      - name: Install dependencies
         run: |
-          python -u - <<'PY'
+          python -m pip install --upgrade pip
+          pip install numpy pandas requests yfinance lxml html5lib pandas-market-calendars
+
+      - name: Run V1.1.3 Daily Report via Core Decision API
+        env:
+          HOLDINGS_PATH: ${{ inputs.holdings_path }}
+          LOOKBACK_DAYS: ${{ inputs.lookback_days }}
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: |
+          python - <<'PY'
           import os
           import smtplib
-          from datetime import datetime, timezone, timedelta
-          from email.mime.multipart import MIMEMultipart
           from email.mime.text import MIMEText
           from pathlib import Path
           import numpy as np
           import pandas as pd
           import v10_core as core
 
-          OUT = Path("daily_report_results")
-          OUT.mkdir(exist_ok=True)
-          holdings = core.load_holdings_state("holdings_state.json")
+          out = Path("daily_report_output")
+          out.mkdir(parents=True, exist_ok=True)
 
-          symbols, sources = core.build_universe(out_dir=OUT, extra_tickers=list(holdings.keys()), require_dow=True, require_ndx=True)
-          end_excl = pd.Timestamp.utcnow().normalize() + pd.Timedelta(days=1)
-          dl_start = end_excl - pd.Timedelta(days=620)
+          lookback = int(os.environ["LOOKBACK_DAYS"])
+          today = pd.Timestamp.utcnow().tz_localize(None).normalize()
+          start_dl = today - pd.Timedelta(days=lookback)
+          end_dl = today + pd.Timedelta(days=1)
+          cal = core.get_nyse_trading_calendar(start_dl, end_dl)
 
-          proxy = core.fetch_history(core.PROXY_SYMBOL, dl_start, end_excl)
-          regime = core.make_regime(proxy)
-          asof_date = proxy.index[-1]
-          regime_state = core.get_regime_at(regime, asof_date)
+          holdings = core.load_and_validate_holdings(
+              os.environ["HOLDINGS_PATH"],
+              expected_count=core.EXPECTED_HOLDINGS_COUNT,
+              trading_calendar=cal,
+          )
+
+          signal_universe, monitor_universe, _ = core.build_universe(
+              out_dir=out,
+              extra_holdings=list(holdings.keys()),
+              require_dow=True,
+              require_ndx=True,
+          )
+
+          errors = []
+          try:
+              proxy_raw = core.fetch_history(core.PROXY_SYMBOL, start_dl, end_dl)
+              regime = core.make_regime(proxy_raw)
+          except Exception as exc:
+              regime = pd.Series(dtype=object)
+              errors.append({"ticker": core.PROXY_SYMBOL, "reason": str(exc)})
 
           try:
-              vix = core.fetch_history("^VIX", dl_start, end_excl)["Close"]
-              vix_val = float(vix.loc[vix.index <= asof_date].iloc[-1])
-          except Exception:
-              vix_val = float("nan")
+              vix_series = core.fetch_history("^VIX", start_dl, end_dl)["Close"]
+          except Exception as exc:
+              vix_series = pd.Series(dtype=float)
+              errors.append({"ticker": "^VIX", "reason": str(exc)})
 
-          holding_rows, new_buy_rows, stale_symbols = [], [], []
-          for sym in symbols:
+          ind_map = {}
+          for sym in monitor_universe:
               try:
-                  raw = core.fetch_history(sym, dl_start, end_excl)
+                  raw = core.fetch_history(sym, start_dl, end_dl)
                   if len(raw) < 220:
+                      errors.append({"ticker": sym, "reason": f"INSUFFICIENT_WARMUP({len(raw)})"})
                       continue
-                  ind = core.indicators(raw)
-                  row = ind.iloc[-1]
-                  sym_date = ind.index[-1]
-                  date_ok = (sym_date == asof_date)
-                  if sym in holdings and not date_ok:
-                      stale_symbols.append(f"{sym}({sym_date.strftime('%Y-%m-%d')})")
+                  ind_map[sym] = core.indicators(raw)
+              except Exception as exc:
+                  errors.append({"ticker": sym, "reason": str(exc)})
 
-                  c = float(row["close"])
-                  buy_sig = core.classify_buy_signal(sym, row, regime_state, vix_val)
-                  sell_sig = core.is_sell_signal(row)
+          pd.DataFrame(errors, columns=["ticker", "reason"]).to_csv(out / "data_errors.csv", index=False)
 
-                  if sym in holdings:
-                      h = holdings[sym]
-                      qty = float(h["qty"])
-                      cost = float(h["cost"])
-                      stop_eff = float(h.get("stop", cost - core.STOP_ATR * float(row["atr"])))
-                      stop_hit = (float(row["low"]) <= stop_eff) and date_ok
-                      pnl_pct = (c / cost - 1.0) * 100.0
-                      mv = c * qty
-
-                      if not date_ok:
-                          action, reason = "不动（待对齐日期）", f"最新K线 {sym_date.strftime('%Y-%m-%d')} != SPY {asof_date.strftime('%Y-%m-%d')}"
-                      elif stop_hit:
-                          action, reason = "卖出（触及止损）", f"盘中低点 {float(row['low']):.2f} <= 有效止损 {stop_eff:.2f}"
-                      elif sell_sig:
-                          action, reason = "卖出（趋势转弱）", "收盘 < MA50 且 MA50 拐头向下"
-                      elif buy_sig and (int(h.get("tranches_bought", 1)) < 1 + core.PYRAMID_MAX_ADDS):
-                          action, reason = "买（可加仓）", f"触发 {buy_sig[0]}（需复核加仓预算与ATR门槛）"
-                      else:
-                          action, reason = "不动（持有）", f"有效止损 {stop_eff:.2f}，未触发退出或加仓"
-
-                      holding_rows.append({
-                          "ticker": sym, "action": action, "qty": int(qty), "cost": cost,
-                          "close": c, "pnl_pct": pnl_pct, "mv": mv, "stop_eff": stop_eff,
-                          "tranches": int(h.get("tranches_bought", 1)), "reason": reason
-                      })
-                  else:
-                      if buy_sig and date_ok:
-                          new_buy_rows.append({
-                              "ticker": sym, "signal": buy_sig[0], "close": c,
-                              "stop_init": core.calculate_initial_stop(c, row["atr"]),
-                              "adv_m": float(row["adv20"]) / 1e6,
-                              "rvol": float(row["rvol"]), "rsi": float(row["rsi"]), "adx": float(row["adx"])
-                          })
-              except Exception:
+          # Evaluate holdings (explicitly flagging STOP_DATA_MISSING & POSITION_HISTORY_INCOMPLETE)
+          holdings_rows = []
+          missing_stop_count = 0
+          incomplete_hist_count = 0
+          for sym, h in holdings.items():
+              if h["stop"] is None:
+                  missing_stop_count += 1
+              if h["history_status"] != "COMPLETE":
+                  incomplete_hist_count += 1
+              x = ind_map.get(sym)
+              if x is None or x.empty:
+                  holdings_rows.append({
+                      "ticker": sym, "qty": h["qty"], "cost": h["cost"],
+                      "action": "DATA_MISSING", "signal": "",
+                      "stop_status": "STOP_DATA_MISSING" if h["stop"] is None else f"{h['stop']:.2f}",
+                      "ref_stop_type": "N/A", "close_based_ref_stop": np.nan,
+                      "history_status": h["history_status"], "reason": "NO_MARKET_DATA",
+                  })
                   continue
+              last_d = x.index[-1]
+              reg_val = core.get_regime_at_close(regime, last_d)
+              pv = vix_series.loc[vix_series.index <= last_d] if not vix_series.empty else pd.Series(dtype=float)
+              vix_val = float(pv.iloc[-1]) if not pv.empty else float("nan")
+              dec = core.evaluate_daily_decision(
+                  sym, x.loc[last_d], reg_val, vix_val,
+                  holding_state=h, account_state=None,
+                  current_date=last_d, trading_calendar=cal, can_signal=True,
+              )
+              holdings_rows.append({
+                  "ticker": sym, "qty": h["qty"], "cost": h["cost"],
+                  "action": dec["action"], "signal": dec["signal"] or "",
+                  "stop_status": dec["stop_status"],
+                  "ref_stop_type": "CLOSE_BASED_REFERENCE",
+                  "close_based_ref_stop": dec["close_based_ref_stop"],
+                  "history_status": h["history_status"], "reason": dec["reason"],
+              })
 
-          h_df = pd.DataFrame(holding_rows)
-          b_df = pd.DataFrame(new_buy_rows)
+          # Evaluate new buy candidates across signal_universe
+          cand_rows = []
+          for sym in signal_universe:
+              if sym in holdings:
+                  continue
+              x = ind_map.get(sym)
+              if x is None or x.empty:
+                  continue
+              last_d = x.index[-1]
+              reg_val = core.get_regime_at_close(regime, last_d)
+              pv = vix_series.loc[vix_series.index <= last_d] if not vix_series.empty else pd.Series(dtype=float)
+              vix_val = float(pv.iloc[-1]) if not pv.empty else float("nan")
+              dec = core.evaluate_daily_decision(sym, x.loc[last_d], reg_val, vix_val, holding_state=None, can_signal=True)
+              if dec["action"] == "NEW_BUY_CANDIDATE":
+                  cand_rows.append({
+                      "ticker": sym, "date": last_d.strftime("%Y-%m-%d"),
+                      "signal": dec["signal"], "regime": reg_val, "reason": dec["reason"],
+                  })
+
+          h_df = pd.DataFrame(holdings_rows)
+          c_df = pd.DataFrame(cand_rows, columns=["ticker", "date", "signal", "regime", "reason"])
+          h_df.to_csv(out / "holdings_decisions.csv", index=False)
+          c_df.to_csv(out / "buy_candidates.csv", index=False)
+
+          lines = [
+              f"Swing V10 Daily Report (V1.1.3) | As of {today.strftime('%Y-%m-%d')}",
+              f"Holdings audited: {len(holdings)} | STOP_DATA_MISSING: {missing_stop_count} | POSITION_HISTORY_INCOMPLETE: {incomplete_hist_count}",
+              f"Data errors: {len(errors)} (see data_errors.csv)",
+              f"Buy candidates: {len(c_df)}",
+              "",
+              "Note: STOP_DATA_MISSING means no broker-confirmed stop is set; CLOSE_BASED_REFERENCE is NOT a confirmed stop.",
+              "Note: Pyramiding with missing account cash/equity/history returns PYRAMID_CONDITIONAL_DATA_MISSING.",
+          ]
           if not h_df.empty:
-              h_df.to_csv(OUT / "holdings_guidance.csv", index=False)
-          if not b_df.empty:
-              b_df.to_csv(OUT / "new_buy_candidates.csv", index=False)
+              actionable = h_df[h_df["action"] != "HOLD"]
+              if not actionable.empty:
+                  lines.append("\nActionable / Conditional Holdings:")
+                  for _, r in actionable.iterrows():
+                      lines.append(f"- {r['ticker']}: {r['action']} | stop={r['stop_status']} | hist={r['history_status']} | {r['reason']}")
+          body = "\n".join(lines)
+          (out / "report.txt").write_text(body, encoding="utf-8")
+          print(body)
 
-          sgt_now = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M SGT")
-          asof_str = asof_date.strftime("%Y-%m-%d")
-          total_mv = float(h_df["mv"].sum()) if not h_df.empty else 0.0
-          sell_cnt = int(h_df["action"].str.startswith("卖出").sum()) if not h_df.empty else 0
-          add_cnt = int(h_df["action"].str.startswith("买").sum()) if not h_df.empty else 0
-          hold_cnt = int(h_df["action"].str.startswith("不动").sum()) if not h_df.empty else 0
-
-          h_rows_html = "".join(
-              f"<tr><td><b>{r['ticker']}</b></td><td>{r['action']}</td><td align='right'>{r['qty']}</td>"
-              f"<td align='right'>{r['cost']:.3f}</td><td align='right'>{r['close']:.2f}</td>"
-              f"<td align='right'>{r['pnl_pct']:+.2f}%</td><td align='right'>{r['stop_eff']:.2f}</td>"
-              f"<td align='right'>{r['tranches']}</td><td>{r['reason']}</td></tr>"
-              for _, r in (h_df.iterrows() if not h_df.empty else [])
-          )
-          b_rows_html = "".join(
-              f"<tr><td><b>{r['ticker']}</b></td><td>{r['signal']}</td><td align='right'>{r['close']:.2f}</td>"
-              f"<td align='right'>{r['stop_init']:.2f}</td><td align='right'>{r['adv_m']:.1f}M</td>"
-              f"<td align='right'>{r['rvol']:.2f}</td><td align='right'>{r['rsi']:.1f}</td><td align='right'>{r['adx']:.1f}</td></tr>"
-              for _, r in (b_df.head(20).iterrows() if not b_df.empty else [])
-          ) or "<tr><td colspan='8'>今日无符合 V10 条件的新买点。</td></tr>"
-
-          subject = f"[V10美股日报] {asof_str} | {regime_state} | 卖:{sell_cnt} 加仓:{add_cnt} 新买:{len(b_df)}"
-          html = f"""
-          <html><body style="font-family:Arial,sans-serif;font-size:13px;">
-            <h2>V10-SP500-DJIA-NDX 每日交易指引（{asof_str}）</h2>
-            <p>生成时间：{sgt_now} | SPY: <b>{regime_state}</b> | VIX: <b>{vix_val:.2f}</b> | 持仓市值: <b>${total_mv:,.2f}</b></p>
-            <p>持仓汇总：卖出 {sell_cnt} | 可加仓 {add_cnt} | 不动 {hold_cnt} | 新买点 {len(b_df)}</p>
-            <p style="color:#666;">数据源：{sources} | 日期未对齐持仓：{', '.join(stale_symbols) if stale_symbols else '无'}</p>
-            <h3>一、实际持仓操作指引</h3>
-            <table border="1" cellspacing="0" cellpadding="5" style="border-collapse:collapse;width:100%;">
-              <tr style="background:#f2f2f2;"><th>代码</th><th>指引</th><th>股数</th><th>成本</th><th>收盘</th><th>浮盈亏</th><th>有效止损</th><th>批数</th><th>说明</th></tr>
-              {h_rows_html}
-            </table>
-            <h3>二、全市场新买点候选（Top 20）</h3>
-            <table border="1" cellspacing="0" cellpadding="5" style="border-collapse:collapse;width:100%;">
-              <tr style="background:#f2f2f2;"><th>代码</th><th>信号</th><th>收盘</th><th>初始止损</th><th>ADV20</th><th>RVOL</th><th>RSI</th><th>ADX</th></tr>
-              {b_rows_html}
-            </table>
-          </body></html>
-          """
-          (OUT / "daily_report.html").write_text(html, encoding="utf-8")
-
-          user = os.getenv("GMAIL_USER", "").strip()
-          pwd = os.getenv("GMAIL_APP_PASSWORD", "").strip()
-          to_addr = os.getenv("REPORT_TO_EMAIL", user).strip()
-          if user and pwd:
-              msg = MIMEMultipart("alternative")
-              msg["Subject"] = subject
-              msg["From"] = user
-              msg["To"] = to_addr
-              msg.attach(MIMEText(subject, "plain", "utf-8"))
-              msg.attach(MIMEText(html, "html", "utf-8"))
-              with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as s:
-                  s.login(user, pwd)
-                  s.sendmail(user, [to_addr], msg.as_string())
+          smtp_host = os.environ.get("SMTP_HOST", "")
+          if smtp_host and os.environ.get("MAIL_TO"):
+              msg = MIMEText(body, "plain", "utf-8")
+              msg["Subject"] = f"Swing V10 Daily Report ({today.strftime('%Y-%m-%d')}) | Err:{len(errors)} | NoStop:{missing_stop_count}"
+              msg["From"] = os.environ.get("SMTP_USER", "")
+              msg["To"] = os.environ["MAIL_TO"]
+              with smtplib.SMTP(smtp_host, int(os.environ.get("SMTP_PORT", "587"))) as s:
+                  s.starttls()
+                  s.login(os.environ["SMTP_USER"], os.environ["SMTP_PASS"])
+                  s.send_message(msg)
           PY
-      - uses: actions/upload-artifact@v4
-        if: always()
+
+      - name: Upload Daily Report Artifacts
+        uses: actions/upload-artifact@v4
         with:
           name: swing-v10-daily-report
-          path: daily_report_results/
-          retention-days: 30
+          path: daily_report_output/
