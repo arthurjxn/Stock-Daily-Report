@@ -1,4 +1,4 @@
-name: Swing Strategy Historical Backtest V8.2 (Moomoo US Dynamic Stop & TP1-Lock)
+name: Swing Strategy Historical Backtest V8.3 (Moomoo US Concentrated 60/100)
 
 on:
   workflow_dispatch:
@@ -60,7 +60,7 @@ jobs:
           warnings.filterwarnings("ignore")
 
           # ============================================================
-          # 1. CONFIGURATION (MOOMOO US, V8.2 DYNAMIC STOP & TP1-LOCK)
+          # 1. CONFIGURATION (MOOMOO US, V8.3 CONCENTRATED 60% / 100%)
           # ============================================================
 
           OUT = Path("backtest_results")
@@ -74,9 +74,10 @@ jobs:
               raise ValueError("START_DATE must be earlier than END_DATE")
 
           INITIAL_CAPITAL = 50000.0
-          ORDER_BUDGET_PCT = 0.20          # Base tranche budget
-          MAX_SYMBOL_BUDGET_PCT = 0.50     # Max total budget per symbol after pyramiding
-          RISK_PCT = 0.02
+          ORDER_BUDGET_PCT = 0.25          # Standard signal initial budget
+          STRONG_INITIAL_BUDGET_PCT = 0.60 # Strong signal / GAP_UP_PULLBACK initial budget
+          MAX_SYMBOL_BUDGET_PCT = 1.00     # Up to 100% single-stock allocation
+          DISABLE_POSITION_CAPS = True     # Ignore RISK_PCT / HIGH_VOL / LEVERAGED caps
 
           # Moomoo per-order fixed fee (USD): ~1-2 USD per side (buy & sell)
           FEE_PER_SIDE_USD = 1.5
@@ -94,10 +95,10 @@ jobs:
           GAP_UP_MIN_PCT = 10.0
           GAP_UP_MIN_RVOL = 2.0
 
-          # Pyramiding (strong-signal / gap-up pullback, capped at 50% budget)
+          # Pyramiding (strong-signal / gap-up pullback, capped at 100% budget)
           ENABLE_PYRAMIDING = True
           PYRAMID_MIN_PROFIT_ATR = 1.5
-          PYRAMID_STEP_BUDGET_PCT = 0.15
+          PYRAMID_STEP_BUDGET_PCT = 0.40   # Add remaining 40% to reach up to 100%
           PYRAMID_MIN_DAYS_GAP = 1
           PYRAMID_MAX_ADDS = 2             # Max 3 tranches total (1 entry + up to 2 adds)
           STRONG_BREAKOUT_RVOL = 1.8
@@ -105,16 +106,16 @@ jobs:
           STRONG_PULLBACK_RVOL = 1.3
           STRONG_PULLBACK_RSI_MIN = 50.0
 
-          # Staged entry & exit (scale-in / scale-out)
-          ENABLE_STAGED_ENTRY = True
-          SCALE_IN_TRANCHES = 2
+          # Staged entry & exit (disable initial half-split so strong signals go straight to 60%)
+          ENABLE_STAGED_ENTRY = False
+          SCALE_IN_TRANCHES = 1
           ENABLE_SCALE_OUT = True
           TP1_ATR = 2.5
           TP1_SELL_FRAC = 0.35
           TP2_ATR = 4.5
           TP2_SELL_FRAC = 0.35
 
-          # Right-side filters (V7/V8.1 baseline)
+          # Right-side filters (V8.2 baseline)
           STRICT_UPTREND_ONLY = False
           MAX_ATR_PCT_NON_DEFENSIVE = 6.5
           ENABLE_OVERSOLD_REVERSAL = False
@@ -122,7 +123,6 @@ jobs:
           BREAKOUT_MIN_ADV_USD = 5_000_000
           BREAKOUT_MIN_RVOL = 1.2
           PULLBACK_MIN_RVOL = 1.0
-          HIGH_VOL_QTY_MULT = 0.5
           MAX_OPEN_POSITIONS = 10
 
           TICKERS = """
@@ -139,11 +139,6 @@ jobs:
           ))
 
           PROXY_SYMBOL = "SPY"
-          LEVERAGED = {"RKLX", "POEL"}
-          HIGH_VOL_CAP = {
-              "RKLX", "POEL", "MSTR", "TSLA", "SOUN", "IREN", "OKLO",
-              "AEHR", "RKLB", "BE", "MRNA", "ONDS", "EVAX"
-          }
           DEFENSIVE = {"JNJ", "UNH", "CVS", "HRL", "MCD", "WMT", "MO", "VPU", "XOM"}
 
           # ============================================================
@@ -385,8 +380,7 @@ jobs:
               if STRICT_UPTREND_ONLY and regime_state != "UPTREND":
                   return None
 
-              regime_mult = 1.0 if regime_state == "UPTREND" else 0.5
-              qty_factor = regime_mult * (0.5 if defensive else 1.0)
+              qty_factor = 1.0
 
               if ENABLE_GAP_UP_PULLBACK and bool(z["gap_up_pullback"]):
                   return ("GAP_UP_PULLBACK", STOP_ATR, qty_factor, True)
@@ -801,7 +795,7 @@ jobs:
                       "open_positions": len(open_positions)
                   })
 
-                  # Pyramiding with dynamic stop recalculation (capped at 50% budget)
+                  # Pyramiding up to 100% single-stock budget
                   if ENABLE_PYRAMIDING and day_regime != "RISK_OFF":
                       for pos in open_positions:
                           if pos["tranches_bought"] >= (1 + PYRAMID_MAX_ADDS):
@@ -833,8 +827,7 @@ jobs:
                           if remaining_budget <= 0:
                               continue
 
-                          vol_mult = HIGH_VOL_QTY_MULT if symbol in HIGH_VOL_CAP else 1.0
-                          add_budget = min(remaining_budget, mtm * PYRAMID_STEP_BUDGET_PCT * vol_mult)
+                          add_budget = min(remaining_budget, mtm * PYRAMID_STEP_BUDGET_PCT, max(0.0, cash - FEE_PER_SIDE_USD))
 
                           entry_raw = float(bar["open"])
                           atr = float(sig["atr"])
@@ -843,8 +836,6 @@ jobs:
 
                           entry = entry_raw * (1 + SLIPPAGE_BPS / 10000)
                           shares_add = int(add_budget // entry)
-                          if symbol in LEVERAGED:
-                              shares_add = int(shares_add * 0.5)
                           if shares_add <= 0:
                               continue
 
@@ -866,7 +857,6 @@ jobs:
                               pos["max_budget_pct_used"], pos["budget_used_usd"] / max(mtm, 1.0)
                           )
 
-                          # Recalculate stop using updated average entry & ATR after pyramiding
                           if RECALC_STOP_ON_PYRAMID:
                               new_avg = pos["cost_basis_usd"] / pos["shares"]
                               recalc_stop = new_avg - STOP_ATR * atr
@@ -893,7 +883,7 @@ jobs:
                               "return_pct": 0.0
                           })
 
-                  # New entries (GAP_UP_PULLBACK prioritized first)
+                  # New entries (Strong signals go straight to 60% of equity, capped only by available cash)
                   candidates = []
                   for symbol, x in data.items():
                       if date not in x.index:
@@ -921,6 +911,8 @@ jobs:
                   for _, _, symbol, x, signal_date, sig in candidates:
                       if len(open_positions) >= MAX_OPEN_POSITIONS:
                           break
+                      if cash <= FEE_PER_SIDE_USD:
+                          break
                       if date not in x.index:
                           continue
 
@@ -931,18 +923,9 @@ jobs:
                           continue
 
                       entry = entry_raw * (1 + SLIPPAGE_BPS / 10000)
-                      regime_mult = float(sig["qty_factor"])
-                      vol_mult = HIGH_VOL_QTY_MULT if symbol in HIGH_VOL_CAP else 1.0
-                      stage_mult = (1.0 / SCALE_IN_TRANCHES) if ENABLE_STAGED_ENTRY else 1.0
-
-                      order_budget = mtm * ORDER_BUDGET_PCT * vol_mult * stage_mult
-                      risk_cash = order_budget * RISK_PCT * regime_mult
-                      risk_shares = int(risk_cash // (STOP_ATR * atr))
-                      budget_shares = int((order_budget * regime_mult) // entry)
-
-                      shares = min(risk_shares, budget_shares)
-                      if symbol in LEVERAGED:
-                          shares = int(shares * 0.5)
+                      base_pct = STRONG_INITIAL_BUDGET_PCT if bool(sig["strong_signal"]) else ORDER_BUDGET_PCT
+                      target_budget = min(mtm * base_pct, max(0.0, cash - FEE_PER_SIDE_USD))
+                      shares = int(target_budget // entry)
                       if shares <= 0:
                           continue
 
@@ -962,7 +945,6 @@ jobs:
                           "signal_date": signal_date,
                           "entry_date": date,
                           "entry_regime": day_regime,
-                          "is_high_vol_capped": symbol in HIGH_VOL_CAP,
                           "shares": shares,
                           "cost_basis_usd": notional_usd,
                           "total_bought_usd": notional_usd,
@@ -1159,7 +1141,9 @@ jobs:
                   "end_date_inclusive": str(END_INPUT.date()),
                   "initial_capital_usd": INITIAL_CAPITAL,
                   "order_budget_pct": ORDER_BUDGET_PCT,
+                  "strong_initial_budget_pct": STRONG_INITIAL_BUDGET_PCT,
                   "max_symbol_budget_pct": MAX_SYMBOL_BUDGET_PCT,
+                  "disable_position_caps": DISABLE_POSITION_CAPS,
                   "recalc_stop_on_pyramid": RECALC_STOP_ON_PYRAMID,
                   "lock_stop_after_tp1": LOCK_STOP_AFTER_TP1,
                   "enable_gap_up_pullback": ENABLE_GAP_UP_PULLBACK,
@@ -1167,19 +1151,17 @@ jobs:
                   "gap_up_min_rvol": GAP_UP_MIN_RVOL,
                   "enable_pyramiding": ENABLE_PYRAMIDING,
                   "pyramid_max_adds": PYRAMID_MAX_ADDS,
-                  "enable_staged_entry": ENABLE_STAGED_ENTRY,
                   "enable_scale_out": ENABLE_SCALE_OUT,
                   "fee_per_side_usd": FEE_PER_SIDE_USD,
                   "stop_atr": STOP_ATR,
                   "trail_activate_atr": TRAIL_ACTIVATE_ATR,
                   "trail_atr": TRAIL_ATR,
-                  "strict_uptrend_only": STRICT_UPTREND_ONLY,
-                  "max_atr_pct_non_defensive": MAX_ATR_PCT_NON_DEFENSIVE,
                   "final_equity_usd": float(equity["equity"].iloc[-1]) if not equity.empty else np.nan,
                   "total_return_pct": total_return,
                   "annualized_return_pct": annualized_return,
                   "max_drawdown_pct": max_dd,
                   "sharpe_daily_252": sharpe,
+                  "avg_cash_ratio_pct": float((equity["cash"] / equity["equity"]).mean() * 100) if not equity.empty else np.nan,
                   "closed_cycles": len(trade_df),
                   "total_fills": len(fills_df),
                   "gap_pullback_cycles": gap_cycles,
@@ -1204,7 +1186,7 @@ jobs:
                   plt.figure(figsize=(11, 5))
                   plt.plot(equity["date"], equity["equity"], label="Strategy equity")
                   plt.axhline(INITIAL_CAPITAL, linestyle="--", label="Initial capital")
-                  plt.title("Swing Strategy Backtest Equity Curve V8.2 (Moomoo US Dynamic Stop & TP1-Lock)")
+                  plt.title("Swing Strategy Backtest Equity Curve V8.3 (Moomoo US Concentrated 60/100)")
                   plt.xlabel("Date")
                   plt.ylabel("Equity (USD)")
                   plt.legend()
@@ -1221,7 +1203,7 @@ jobs:
                   plt.savefig(OUT / "drawdown.png", dpi=140)
                   plt.close()
 
-              print("BACKTEST V8.2 (MOOMOO US DYNAMIC STOP & TP1-LOCK) COMPLETE", flush=True)
+              print("BACKTEST V8.3 (MOOMOO US CONCENTRATED 60/100) COMPLETE", flush=True)
 
           try:
               main()
@@ -1236,7 +1218,7 @@ jobs:
         run: |
           if [ -f backtest_results/summary.csv ]; then
             {
-              echo "### Backtest V8.2 Summary (Moomoo US Dynamic Stop & TP1-Lock)"
+              echo "### Backtest V8.3 Summary (Moomoo US Concentrated 60/100)"
               python - <<'PY'
           import pandas as pd
           df = pd.read_csv("backtest_results/summary.csv")
@@ -1255,7 +1237,7 @@ jobs:
       - name: Upload backtest results
         uses: actions/upload-artifact@v4
         with:
-          name: swing-backtest-v8-2-moomoo-results
+          name: swing-backtest-v8-3-moomoo-results
           path: backtest_results/
           if-no-files-found: warn
           retention-days: 90
