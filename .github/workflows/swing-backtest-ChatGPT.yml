@@ -1,4 +1,4 @@
-name: Swing Strategy Historical Backtest V3 (Moomoo US)
+name: Swing Strategy Historical Backtest V4 (Moomoo US)
 
 on:
   workflow_dispatch:
@@ -60,7 +60,7 @@ jobs:
           warnings.filterwarnings("ignore")
 
           # ============================================================
-          # 1. CONFIGURATION (MOOMOO US, NO MAX HOLD DAYS)
+          # 1. CONFIGURATION (MOOMOO US, COMPOUNDING + TRAILING STOP)
           # ============================================================
 
           OUT = Path("backtest_results")
@@ -74,15 +74,18 @@ jobs:
               raise ValueError("START_DATE must be earlier than END_DATE")
 
           INITIAL_CAPITAL = 50000.0
-          ORDER_BUDGET = 10000.0
+          # Dynamic compounding position sizing (% of current total equity)
+          ORDER_BUDGET_PCT = 0.20
           RISK_PCT = 0.02
 
           # Moomoo per-order fixed fee (USD): ~1-2 USD per side (buy & sell)
           FEE_PER_SIDE_USD = 1.5
           SLIPPAGE_BPS = 10.0
 
+          # Initial hard stop & Trailing Stop parameters (no fixed target cap)
           STOP_ATR = 2.0
-          TARGET_ATR = 2.5
+          TRAIL_ACTIVATE_ATR = 2.0
+          TRAIL_ATR = 2.5
 
           MIN_ADV_USD = 2_000_000
           MAX_OPEN_POSITIONS = 10
@@ -304,7 +307,7 @@ jobs:
                   and float(z["rsi"]) > float(z["rsi_prev"])
                   and bool(z["bull"])
               ):
-                  return ("PULLBACK BUY", STOP_ATR, TARGET_ATR, qty_factor)
+                  return ("PULLBACK BUY", STOP_ATR, qty_factor)
 
               if (
                   price > float(z["ma50"])
@@ -314,7 +317,7 @@ jobs:
                   and float(z["rsi"]) <= 70
                   and di_up
               ):
-                  return ("BREAKOUT WATCH", STOP_ATR, TARGET_ATR, qty_factor)
+                  return ("BREAKOUT WATCH", STOP_ATR, qty_factor)
 
               if (
                   float(z["rsi"]) < 28
@@ -323,7 +326,7 @@ jobs:
                   and trend_ok
                   and di_up
               ):
-                  return ("OVERSOLD REVERSAL WATCH", STOP_ATR, TARGET_ATR, qty_factor)
+                  return ("OVERSOLD REVERSAL WATCH", STOP_ATR, qty_factor)
 
               return None
 
@@ -450,7 +453,7 @@ jobs:
                               "adx": float(row["adx"]),
                               "rvol": float(row["rvol"]),
                               "regime": state,
-                              "qty_factor": float(sig[3]),
+                              "qty_factor": float(sig[2]),
                               "adv_usd": float(adv_usd)
                           })
 
@@ -489,7 +492,7 @@ jobs:
               accuracy = pd.DataFrame(accuracy_rows)
               accuracy.to_csv(OUT / "signal_accuracy.csv", index=False)
 
-              # Portfolio simulation (Moomoo fixed fee, NO max hold days)
+              # Portfolio simulation (Compounding + Trailing Stop + Moomoo fixed fee)
               trades = []
               equity_rows = []
 
@@ -520,8 +523,25 @@ jobs:
                       bar = x.loc[date]
                       pos["days"] += 1
 
-                      stop_hit = float(bar["low"]) <= pos["stop"]
-                      target_hit = float(bar["high"]) >= pos["target"]
+                      bar_high = float(bar["high"])
+                      bar_low = float(bar["low"])
+                      bar_close = float(bar["close"])
+
+                      # Update peak price & activate trailing stop
+                      if bar_high > pos["highest_price"]:
+                          pos["highest_price"] = bar_high
+
+                      if (not pos["trailing_active"]) and (
+                          pos["highest_price"] >= pos["entry"] + TRAIL_ACTIVATE_ATR * pos["atr_signal"]
+                      ):
+                          pos["trailing_active"] = True
+
+                      if pos["trailing_active"]:
+                          new_stop = pos["highest_price"] - TRAIL_ATR * pos["atr_signal"]
+                          if new_stop > pos["stop"]:
+                              pos["stop"] = new_stop
+
+                      stop_hit = bar_low <= pos["stop"]
                       sell_sig = (
                           pd.notna(bar["ma50"])
                           and pd.notna(bar["rsi"])
@@ -534,12 +554,9 @@ jobs:
                       reason = None
                       if stop_hit:
                           exit_price = pos["stop"]
-                          reason = "STOP"
-                      elif target_hit:
-                          exit_price = pos["target"]
-                          reason = "TARGET"
+                          reason = "TRAILING_STOP" if pos["trailing_active"] else "STOP"
                       elif sell_sig:
-                          exit_price = float(bar["close"])
+                          exit_price = bar_close
                           reason = "SELL_SIGNAL"
 
                       if exit_price is None:
@@ -551,7 +568,7 @@ jobs:
                       fees_usd = pos["entry_fee_usd"] + FEE_PER_SIDE_USD
                       pnl_usd = gross_usd - fees_usd
 
-                      # Fixed bug: only add net sale proceeds (do NOT double-count notional_usd)
+                      # Exact cash accounting: add net sale proceeds only
                       cash += (exit_price * pos["shares"]) - FEE_PER_SIDE_USD
                       trades.append({
                           **pos,
@@ -612,9 +629,11 @@ jobs:
                       entry = entry_raw * (1 + SLIPPAGE_BPS / 10000)
                       regime_mult = float(sig["qty_factor"])
 
-                      risk_cash = ORDER_BUDGET * RISK_PCT * regime_mult
+                      # Dynamic compounding budget based on current total equity
+                      order_budget = mtm * ORDER_BUDGET_PCT
+                      risk_cash = order_budget * RISK_PCT * regime_mult
                       risk_shares = int(risk_cash // (STOP_ATR * atr))
-                      budget_shares = int((ORDER_BUDGET * regime_mult) // entry)
+                      budget_shares = int((order_budget * regime_mult) // entry)
 
                       shares = min(risk_shares, budget_shares)
                       if symbol in LEVERAGED:
@@ -638,7 +657,8 @@ jobs:
                           "notional_usd": notional_usd,
                           "entry_fee_usd": FEE_PER_SIDE_USD,
                           "stop": entry - STOP_ATR * atr,
-                          "target": entry + TARGET_ATR * atr,
+                          "highest_price": entry,
+                          "trailing_active": False,
                           "atr_signal": atr,
                           "days": 0,
                           "qty_factor": regime_mult
@@ -706,6 +726,9 @@ jobs:
               by_signal = trade_df.groupby("signal").apply(summarize).reset_index() if not trade_df.empty else pd.DataFrame()
               by_signal.to_csv(OUT / "strategy_by_signal.csv", index=False)
 
+              by_exit = trade_df.groupby("exit_reason").apply(summarize).reset_index() if not trade_df.empty else pd.DataFrame()
+              by_exit.to_csv(OUT / "strategy_by_exit_reason.csv", index=False)
+
               if not accuracy.empty:
                   accuracy_summary = (
                       accuracy.groupby(["signal", "horizon_days"])
@@ -766,8 +789,10 @@ jobs:
                   "start_date": str(START.date()),
                   "end_date_inclusive": str(END_INPUT.date()),
                   "initial_capital_usd": INITIAL_CAPITAL,
-                  "order_budget_usd": ORDER_BUDGET,
+                  "order_budget_pct": ORDER_BUDGET_PCT,
                   "fee_per_side_usd": FEE_PER_SIDE_USD,
+                  "trail_activate_atr": TRAIL_ACTIVATE_ATR,
+                  "trail_atr": TRAIL_ATR,
                   "max_hold_days": "NONE",
                   "final_equity_usd": float(equity["equity"].iloc[-1]) if not equity.empty else np.nan,
                   "total_return_pct": total_return,
@@ -789,7 +814,7 @@ jobs:
                   plt.figure(figsize=(11, 5))
                   plt.plot(equity["date"], equity["equity"], label="Strategy equity")
                   plt.axhline(INITIAL_CAPITAL, linestyle="--", label="Initial capital")
-                  plt.title("Swing Strategy Backtest Equity Curve (Moomoo US)")
+                  plt.title("Swing Strategy Backtest Equity Curve V4 (Moomoo US, Trailing + Compounding)")
                   plt.xlabel("Date")
                   plt.ylabel("Equity (USD)")
                   plt.legend()
@@ -824,12 +849,11 @@ jobs:
               </style>
               </head>
               <body>
-              <h1>Swing Strategy Historical Backtest V3 (Moomoo US)</h1>
-              <p>Period: {START.date()} to {END_INPUT.date()} (inclusive) | Fee: ${FEE_PER_SIDE_USD}/side | Max hold: NONE</p>
+              <h1>Swing Strategy Historical Backtest V4 (Moomoo US)</h1>
+              <p>Period: {START.date()} to {END_INPUT.date()} (inclusive) | Fee: ${FEE_PER_SIDE_USD}/side | Budget: {ORDER_BUDGET_PCT*100:.0f}% Equity | Trailing Stop: +{TRAIL_ACTIVATE_ATR} ATR activate, {TRAIL_ATR} ATR trail</p>
               <h2>Portfolio simulation</h2>
               <p>
               Initial capital: ${INITIAL_CAPITAL:,.2f}<br>
-              Order budget: ${ORDER_BUDGET:,.2f}<br>
               Final equity: {final_equity}<br>
               Total return: {total_return_text}<br>
               Annualized return: {annualized_text}<br>
@@ -839,6 +863,8 @@ jobs:
               </p>
               <h2>Strategy by signal</h2>
               {by_signal.to_html(index=False) if not by_signal.empty else '<p>No closed trades.</p>'}
+              <h2>Strategy by exit reason</h2>
+              {by_exit.to_html(index=False) if not by_exit.empty else '<p>No closed trades.</p>'}
               <h2>Benchmarks</h2>
               {benchmark_df.to_html(index=False) if not benchmark_df.empty else '<p>No benchmark data.</p>'}
               <h2>Summary</h2>
@@ -847,7 +873,7 @@ jobs:
               </html>
               """
               (OUT / "backtest_report.html").write_text(report, encoding="utf-8")
-              print("BACKTEST V3 (MOOMOO US) COMPLETE", flush=True)
+              print("BACKTEST V4 (MOOMOO US) COMPLETE", flush=True)
 
           try:
               main()
@@ -862,7 +888,7 @@ jobs:
         run: |
           if [ -f backtest_results/summary.csv ]; then
             {
-              echo "### Backtest V3 Summary (Moomoo US)"
+              echo "### Backtest V4 Summary (Moomoo US)"
               python - <<'PY'
           import pandas as pd
           df = pd.read_csv("backtest_results/summary.csv")
@@ -881,7 +907,7 @@ jobs:
       - name: Upload backtest results
         uses: actions/upload-artifact@v4
         with:
-          name: swing-backtest-v3-moomoo-results
+          name: swing-backtest-v4-moomoo-results
           path: backtest_results/
           if-no-files-found: warn
           retention-days: 90
