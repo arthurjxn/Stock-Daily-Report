@@ -498,7 +498,7 @@ def calculate_position_size(equity, cash, entry_price):
     return shares, exec_price
 
 def compute_gap_stop_raw_price(bar_open, stop_price):
-    return float(stop_price)
+    return min(float(bar_open), float(stop_price))
 
 def evaluate_pyramid_add(
     pos, sig, bar_open, equity, cash, day_regime,
