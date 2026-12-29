@@ -500,55 +500,71 @@ def calculate_position_size(equity, cash, entry_price):
 def compute_gap_stop_raw_price(bar_open, stop_price):
     return min(float(bar_open), float(stop_price))
 
+def _finite_float_or_none(val):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if np.isfinite(f) else None
+
 def evaluate_pyramid_add(
-    pos, sig, bar_open, equity, cash, day_regime,
+    pos, sig, bar_open=None, equity=None, cash=None, day_regime=None,
     current_date=None, trading_calendar=None
 ):
     if not ENABLE_PYRAMIDING:
         return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "PYRAMIDING_DISABLED"}
     if day_regime == "RISK_OFF":
         return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "REGIME_RISK_OFF"}
-    if pos["tranches_bought"] >= (1 + PYRAMID_MAX_ADDS):
+    if int(pos.get("tranches_bought", 1)) >= (1 + PYRAMID_MAX_ADDS):
         return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "MAX_ADDS_REACHED"}
-    if equity is None or cash is None or bar_open is None:
-        return {"status": "CONDITIONAL_DATA_MISSING", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "MISSING_ACCOUNT_EQUITY_OR_CASH"}
-    last_add_date = pos.get("last_add_date")
-    if current_date is None or trading_calendar is None or last_add_date is None:
-        return {"status": "CONDITIONAL_DATA_MISSING", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "POSITION_HISTORY_INCOMPLETE"}
-    td_gap = trading_days_between(trading_calendar, last_add_date, current_date)
-    if td_gap is None:
-        return {"status": "CONDITIONAL_DATA_MISSING", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "INVALID_OR_NON_TRADING_DATE"}
-    if td_gap < PYRAMID_MIN_TRADING_DAYS_GAP:
-        return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "MIN_TRADING_DAYS_GAP_NOT_MET"}
+    if not sig or not sig.get("signal"):
+        return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "NO_TECH_BUY_SIGNAL"}
 
-    avg_entry = pos["cost_basis_usd"] / max(pos["shares"], 1)
-    atr_sig = pos.get("atr_signal")
-    if sig["signal"] != "GAP_UP_PULLBACK":
-        if atr_sig is None or not np.isfinite(float(atr_sig)):
-            return {"status": "CONDITIONAL_DATA_MISSING", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "MISSING_ENTRY_ATR"}
-        if float(bar_open) < avg_entry + PYRAMID_MIN_PROFIT_ATR * float(atr_sig):
-            return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "PROFIT_ATR_THRESHOLD_NOT_MET"}
+    # 保留 ATR 门槛；跳过账户现金/权益、建仓/加仓日期与交易间隔限制
+    avg_entry = _finite_float_or_none(pos.get("cost"))
+    if avg_entry is None and float(pos.get("shares", 0) or 0) > 0 and pos.get("cost_basis_usd") is not None:
+        avg_entry = _finite_float_or_none(float(pos["cost_basis_usd"]) / float(pos["shares"]))
 
-    remaining_budget = (float(equity) * MAX_SYMBOL_BUDGET_PCT) - float(pos["budget_used_usd"])
-    if remaining_budget <= 0:
-        return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "MAX_SYMBOL_BUDGET_REACHED"}
+    atr_ref = _finite_float_or_none(pos.get("entry_atr"))
+    if atr_ref is None:
+        atr_ref = _finite_float_or_none(pos.get("atr_signal"))
+    if atr_ref is None:
+        atr_ref = _finite_float_or_none(sig.get("atr"))
 
-    add_budget = min(remaining_budget, float(equity) * PYRAMID_STEP_BUDGET_PCT, max(0.0, float(cash) - FEE_PER_SIDE_USD))
-    entry_raw = float(bar_open)
-    atr_new = float(sig["atr"])
-    if not np.isfinite(entry_raw) or entry_raw <= 0 or not np.isfinite(atr_new) or atr_new <= 0:
-        return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "INVALID_PRICE_OR_ATR"}
+    ref_price = _finite_float_or_none(bar_open)
+    if ref_price is None:
+        ref_price = _finite_float_or_none(sig.get("close"))
 
-    exec_price = entry_raw * (1 + SLIPPAGE_BPS / 10000.0)
-    shares_add = int(add_budget // exec_price)
-    if shares_add <= 0 or (shares_add * exec_price + FEE_PER_SIDE_USD) > float(cash):
-        return {"status": "BLOCKED", "shares": 0, "exec_price": exec_price, "new_stop": None, "reason": "INSUFFICIENT_CASH"}
+    if sig.get("signal") != "GAP_UP_PULLBACK":
+        if avg_entry is None or atr_ref is None or atr_ref <= 0:
+            return {
+                "status": "CONDITIONAL_DATA_MISSING", "shares": 0, "exec_price": 0.0,
+                "new_stop": None, "reason": "MISSING_COST_OR_ATR_FOR_THRESHOLD"
+            }
+        if ref_price is None:
+            return {
+                "status": "CONDITIONAL_DATA_MISSING", "shares": 0, "exec_price": 0.0,
+                "new_stop": None, "reason": "MISSING_REF_PRICE_FOR_ATR_THRESHOLD"
+            }
+        threshold = avg_entry + PYRAMID_MIN_PROFIT_ATR * atr_ref
+        if ref_price < threshold:
+            return {
+                "status": "BLOCKED", "shares": 0, "exec_price": 0.0,
+                "new_stop": None, "reason": f"PROFIT_ATR_THRESHOLD_NOT_MET ({ref_price:.2f} < {threshold:.2f})"
+            }
 
-    new_shares = pos["shares"] + shares_add
-    new_cost_basis = pos["cost_basis_usd"] + shares_add * exec_price
-    cur_stop = pos.get("stop")
-    new_stop = recalc_stop_on_pyramid(cur_stop, new_cost_basis / new_shares, atr_new) if cur_stop is not None else None
-    return {"status": "ELIGIBLE", "shares": shares_add, "exec_price": exec_price, "new_stop": new_stop, "reason": "OK"}
+    cur_stop = _finite_float_or_none(pos.get("stop"))
+    atr_new = _finite_float_or_none(sig.get("atr"))
+    new_stop = None
+    if cur_stop is not None and avg_entry is not None and atr_new is not None and atr_new > 0:
+        new_stop = recalc_stop_on_pyramid(cur_stop, avg_entry, atr_new)
+
+    return {
+        "status": "ELIGIBLE", "shares": 0, "exec_price": 0.0,
+        "new_stop": new_stop, "reason": f"TECH_SIGNAL_{sig['signal']}_ATR_OK"
+    }
 
 def evaluate_daily_decision(
     symbol, row, regime_state, vix_val,
@@ -593,15 +609,17 @@ def evaluate_daily_decision(
         acct = account_state or {}
         pos_view = {
             "shares": holding_state["qty"],
+            "cost": holding_state["cost"],
             "cost_basis_usd": holding_state["qty"] * holding_state["cost"],
             "budget_used_usd": holding_state["qty"] * holding_state["cost"],
             "tranches_bought": holding_state["tranches_bought"],
+            "entry_atr": holding_state.get("entry_atr"),
             "atr_signal": holding_state.get("entry_atr"),
             "stop": stop_confirmed,
             "last_add_date": holding_state.get("last_add_date"),
         }
         pyr = evaluate_pyramid_add(
-            pos_view, {"signal": buy_sig[0], "atr": atr},
+            pos_view, {"signal": buy_sig[0], "atr": atr, "close": c},
             bar_open=acct.get("bar_open"), equity=acct.get("equity"),
             cash=acct.get("cash"), day_regime=regime_state,
             current_date=current_date, trading_calendar=trading_calendar
