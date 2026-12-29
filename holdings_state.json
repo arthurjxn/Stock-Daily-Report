@@ -1,37 +1,317 @@
 {
-  "UNH":  { "qty": 25,  "cost": 355.342, "entry_date": "2026-01-01", "entry_atr": 6.0,   "stop": 340.342, "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "GOOG": { "qty": 28,  "cost": 317.690, "entry_date": "2026-01-01", "entry_atr": 5.0,   "stop": 305.190, "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "MCD":  { "qty": 14,  "cost": 267.971, "entry_date": "2026-01-01", "entry_atr": 4.0,   "stop": 257.971, "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "COHR": { "qty": 13,  "cost": 263.362, "entry_date": "2026-01-01", "entry_atr": 8.0,   "stop": 243.362, "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "ASTH": { "qty": 100, "cost": 34.925,  "entry_date": "2026-01-01", "entry_atr": 1.5,   "stop": 31.175,  "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "HRL":  { "qty": 120, "cost": 21.881,  "entry_date": "2026-01-01", "entry_atr": 0.5,   "stop": 20.631,  "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "MIRM": { "qty": 20,  "cost": 96.000,  "entry_date": "2026-01-01", "entry_atr": 4.0,   "stop": 86.000,  "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "NVO":  { "qty": 50,  "cost": 38.370,  "entry_date": "2026-01-01", "entry_atr": 1.2,   "stop": 35.370,  "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "CVS":  { "qty": 20,  "cost": 95.995,  "entry_date": "2026-01-01", "entry_atr": 2.0,   "stop": 90.995,  "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "POET": { "qty": 420, "cost": 7.680,   "entry_date": "2026-01-01", "entry_atr": 0.4,   "stop": 6.680,   "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "VSH":  { "qty": 60,  "cost": 33.130,  "entry_date": "2026-01-01", "entry_atr": 1.1,   "stop": 30.380,  "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "IREN": { "qty": 110, "cost": 17.502,  "entry_date": "2026-01-01", "entry_atr": 1.0,   "stop": 15.002,  "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "FN":   { "qty": 4,   "cost": 469.500, "entry_date": "2026-01-01", "entry_atr": 14.0,  "stop": 434.500, "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "AAPL": { "qty": 4,   "cost": 268.920, "entry_date": "2026-01-01", "entry_atr": 5.0,   "stop": 256.420, "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "QQQ":  { "qty": 2,   "cost": 577.070, "entry_date": "2026-01-01", "entry_atr": 8.0,   "stop": 557.070, "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "AEHR": { "qty": 27,  "cost": 74.370,  "entry_date": "2026-01-01", "entry_atr": 3.5,   "stop": 65.620,  "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "RKLB": { "qty": 20,  "cost": 79.650,  "entry_date": "2026-01-01", "entry_atr": 3.5,   "stop": 70.900,  "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "MSTR": { "qty": 15,  "cost": 65.000,  "entry_date": "2026-01-01", "entry_atr": 4.0,   "stop": 55.000,  "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "BAC":  { "qty": 20,  "cost": 54.950,  "entry_date": "2026-01-01", "entry_atr": 1.2,   "stop": 51.950,  "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "EVAX": { "qty": 400, "cost": 2.900,   "entry_date": "2026-01-01", "entry_atr": 0.2,   "stop": 2.400,   "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "OMDA": { "qty": 70,  "cost": 18.776,  "entry_date": "2026-01-01", "entry_atr": 0.9,   "stop": 16.526,  "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "NOK":  { "qty": 90,  "cost": 11.812,  "entry_date": "2026-01-01", "entry_atr": 0.35,  "stop": 10.937,  "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "VOO":  { "qty": 1,   "cost": 582.180, "entry_date": "2026-01-01", "entry_atr": 7.0,   "stop": 564.680, "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "CRDO": { "qty": 7,   "cost": 170.000, "entry_date": "2026-01-01", "entry_atr": 8.0,   "stop": 150.000, "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "ONDS": { "qty": 130, "cost": 9.719,   "entry_date": "2026-01-01", "entry_atr": 0.6,   "stop": 8.219,   "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "RMBS": { "qty": 6,   "cost": 120.700, "entry_date": "2026-01-01", "entry_atr": 5.0,   "stop": 108.200, "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "CMPX": { "qty": 635, "cost": 2.040,   "entry_date": "2026-01-01", "entry_atr": 0.15,  "stop": 1.665,   "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "RKLX": { "qty": 50,  "cost": 24.482,  "entry_date": "2026-01-01", "entry_atr": 1.5,   "stop": 20.732,  "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "ACMR": { "qty": 10,  "cost": 79.000,  "entry_date": "2026-01-01", "entry_atr": 3.5,   "stop": 70.250,  "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "GRCE": { "qty": 100, "cost": 2.400,   "entry_date": "2026-01-01", "entry_atr": 0.18,  "stop": 1.950,   "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "VPU":  { "qty": 1,   "cost": 194.820, "entry_date": "2026-01-01", "entry_atr": 2.5,   "stop": 188.570, "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "SOUN": { "qty": 60,  "cost": 7.918,   "entry_date": "2026-01-01", "entry_atr": 0.5,   "stop": 6.668,   "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "XE":   { "qty": 10,  "cost": 32.000,  "entry_date": "2026-01-01", "entry_atr": 2.0,   "stop": 27.000,  "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "OKLO": { "qty": 5,   "cost": 70.134,  "entry_date": "2026-01-01", "entry_atr": 4.5,   "stop": 58.884,  "tranches_bought": 1, "last_add_date": "2026-01-01" },
-  "POEL": { "qty": 3,   "cost": 43.980,  "entry_date": "2026-01-01", "entry_atr": 3.0,   "stop": 36.480,  "tranches_bought": 1, "last_add_date": "2026-01-01" }
+  "UNH": {
+    "qty": 25,
+    "cost": 355.342,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "GOOG": {
+    "qty": 28,
+    "cost": 317.69,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "MCD": {
+    "qty": 14,
+    "cost": 267.971,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "COHR": {
+    "qty": 13,
+    "cost": 263.362,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "ASTH": {
+    "qty": 100,
+    "cost": 34.925,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "HRL": {
+    "qty": 120,
+    "cost": 21.881,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "MIRM": {
+    "qty": 20,
+    "cost": 96.0,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "NVO": {
+    "qty": 50,
+    "cost": 38.37,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "CVS": {
+    "qty": 20,
+    "cost": 95.995,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "POET": {
+    "qty": 420,
+    "cost": 7.68,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "VSH": {
+    "qty": 60,
+    "cost": 33.13,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "IREN": {
+    "qty": 110,
+    "cost": 17.502,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "FN": {
+    "qty": 4,
+    "cost": 469.5,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "AAPL": {
+    "qty": 4,
+    "cost": 268.92,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "QQQ": {
+    "qty": 2,
+    "cost": 577.07,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "AEHR": {
+    "qty": 27,
+    "cost": 74.37,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "RKLB": {
+    "qty": 20,
+    "cost": 79.65,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "MSTR": {
+    "qty": 15,
+    "cost": 65.0,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "BAC": {
+    "qty": 20,
+    "cost": 54.95,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "EVAX": {
+    "qty": 400,
+    "cost": 2.9,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "OMDA": {
+    "qty": 70,
+    "cost": 18.776,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "NOK": {
+    "qty": 90,
+    "cost": 11.812,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "VOO": {
+    "qty": 1,
+    "cost": 582.18,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "CRDO": {
+    "qty": 7,
+    "cost": 170.0,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "ONDS": {
+    "qty": 130,
+    "cost": 9.719,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "RMBS": {
+    "qty": 6,
+    "cost": 120.7,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "CMPX": {
+    "qty": 635,
+    "cost": 2.04,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "RKLX": {
+    "qty": 50,
+    "cost": 24.482,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "ACMR": {
+    "qty": 10,
+    "cost": 79.0,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "GRCE": {
+    "qty": 100,
+    "cost": 2.4,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "VPU": {
+    "qty": 1,
+    "cost": 194.82,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "SOUN": {
+    "qty": 60,
+    "cost": 7.918,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "XE": {
+    "qty": 10,
+    "cost": 32.0,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "OKLO": {
+    "qty": 5,
+    "cost": 70.134,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  },
+  "POEL": {
+    "qty": 3,
+    "cost": 43.98,
+    "entry_date": null,
+    "entry_atr": null,
+    "stop": null,
+    "tranches_bought": 1,
+    "last_add_date": null
+  }
 }
