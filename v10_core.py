@@ -61,8 +61,8 @@ DEFENSIVE = {"JNJ", "UNH", "CVS", "HRL", "MCD", "WMT", "MO", "VPU", "XOM"}
 
 REQUIRED_INDICATOR_COLS = [
     "close", "open", "high", "low", "rsi", "atr", "atr_pct", "adx", "adx_up",
-    "pdi", "mdi", "ma20", "ma50", "ma200", "ma20_gt_50", "ma50_up",
-    "rvol", "high20", "close_pos", "bull", "adv20"
+    "pdi", "mdi", "ma20", "ma50", "ma200", "ma20_gt_ 50" if False else "ma20_gt_50",
+    "ma50_up", "rvol", "high20", "close_pos", "bull", "adv20"
 ]
 
 SUMMARY_STATS_COLS = [
@@ -77,7 +77,6 @@ ISO_DATE_FULL_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 RECON_TOL = 1e-4
 
 MAX_SIGNAL_UNIVERSE_SIZE = 1500
-RUSSELL2000_TOP_N_LIQUID = 100
 
 CUSTOM_TICKERS = """
 UNH,GOOG,MCD,COHR,ASTH,HRL,MIRM,NVO,POET,CVS,VSH,IREN,FN,AAPL,AEHR,
@@ -94,17 +93,6 @@ GFS,GILD,GOOG,GOOGL,HON,IDXX,ILMN,INTC,INTU,ISRG,KDP,KHC,KLAC,LIN,LRCX,
 LULU,MAR,MCHP,MDB,MDLZ,MELI,META,MNST,MRNA,MRVL,MSFT,MSTR,MU,NFLX,NVDA,
 NXPI,ODFL,ON,ORLY,PANW,PAYX,PCAR,PDD,PEP,PLTR,PYPL,QCOM,REGN,ROP,ROST,
 SBUX,SMCI,SNPS,TEAM,TMUS,TSLA,TTD,TTWO,TXN,VRSK,VRTX,WBD,WDAY,XEL,ZS
-"""
-
-SP400_STATIC_FALLBACK = """
-AA,AAL,AAON,ACI,ACM,ADC,AEIS,AFG,AGCO,AHR,AIT,ALGM,ALK,ALLY,ALSN,
-AM,AMG,AMH,AMKR,AN,ANF,APG,APPF,AR,ARMK,ARW,ARWR,ATI,ATR,AVAV,
-AVNT,AVT,AVTR,AXTA,AYI,BAH,BBWI,BC,BCO,BDC,BURL,CACI,CASY,CDE,
-CLH,CNH,COKE,CRBG,CRS,CSL,CW,DOCN,DOCU,DT,DY,EQH,EWBC,EXEL,FTI,
-GKOS,H,HL,IESC,ITT,JAZZ,JHX,JLL,LAMR,LECO,LSCC,MANH,MEDP,MTSI,
-MTZ,NBIX,NLY,NTNX,NVT,OHI,PAG,PATH,PFGC,PINS,PR,RBA,RBC,RGA,
-RGLD,RNR,ROKU,RS,SANM,SIRI,SITM,SN,SNX,SPXC,SSNC,STRL,SUI,THC,
-TLN,TOST,TRU,TTMI,ULS,USFD,UTHR,VIAV,WCC,WMG,WPC,WWD,XPO
 """
 
 # ============================================================
@@ -157,7 +145,7 @@ def trading_days_between(trading_calendar, prev_date_str, curr_date):
     return int(len(cal[(cal > prev_ts) & (cal <= curr_ts)]))
 
 # ============================================================
-# 3. UNIVERSE CONFIG & FETCHERS
+# 3. UNIVERSE CONFIG & FETCHERS (ZIP 1: CUSTOM + SP500 + DOW30 + NDX100)
 # ============================================================
 def normalize_symbol(sym):
     return str(sym).strip().upper().replace(".", "-")
@@ -175,11 +163,6 @@ def load_universe_config():
         "custom_tickers": [
             normalize_symbol(x) for x in CUSTOM_TICKERS.replace("\n", ",").split(",") if x.strip()
         ],
-        "sp400_fallback": sorted(set(
-            normalize_symbol(x) for x in SP400_STATIC_FALLBACK.replace("\n", ",").split(",") if x.strip()
-        )),
-        "russell2000_candidates": [],
-        "russell2000_top100_override": [],
     }
     cfg_path = _find_repo_root() / "v10_universe.json"
     if not cfg_path.exists():
@@ -263,18 +246,6 @@ def fetch_sp500_tickers():
             pass
     return [], "failed"
 
-def fetch_sp400_tickers(cfg=None):
-    cfg = cfg or load_universe_config()
-    try:
-        html = _http_get_text("https://en.wikipedia.org/wiki/List_of_S%26P_400_companies")
-        syms = _extract_constituent_table_tickers(html, ["symbol", "ticker"])
-        if 350 <= len(syms) <= 450:
-            return syms, "wikipedia"
-    except Exception:
-        pass
-    fallback = cfg.get("sp400_fallback") or []
-    return fallback, "fallback:v10_universe.json"
-
 def fetch_dow_tickers():
     try:
         html = _http_get_text("https://en.wikipedia.org/wiki/Dow_Jones_Industrial_Average")
@@ -320,89 +291,20 @@ def fetch_nasdaq100_tickers():
     ))
     return static_syms, "fallback:static"
 
-def fetch_russell2000_top_liquid_tickers(
-    out_dir=None, top_n=RUSSELL2000_TOP_N_LIQUID, lookback_days=45, cfg=None, excluded=None
-):
-    cfg = cfg or load_universe_config()
-    excl = excluded if excluded is not None else set(cfg.get("excluded_from_pool") or SIGNAL_EXCLUDED_FROM_POOL)
-    repo_root = _find_repo_root()
-
-    override = [s for s in cfg.get("russell2000_top100_override", []) if s not in excl]
-    if override:
-        return override[:top_n], "override:v10_universe.json"
-
-    cache_candidates = []
-    if out_dir is not None:
-        cache_candidates.append(Path(out_dir) / "russell2000_top100_liquid.csv")
-    cache_candidates.append(repo_root / "russell2000_top100_liquid.csv")
-    for cpath in cache_candidates:
-        if cpath.exists():
-            try:
-                cdf = pd.read_csv(cpath)
-                col = "ticker" if "ticker" in cdf.columns else cdf.columns[0]
-                syms = [normalize_symbol(x) for x in cdf[col].dropna().tolist() if str(x).strip()]
-                syms = [s for s in dict.fromkeys(syms) if s not in excl]
-                if syms:
-                    return syms[:top_n], f"cache:{cpath.name}"
-            except Exception:
-                pass
-
-    candidates = [s for s in cfg.get("russell2000_candidates", []) if s not in excl]
-    if not candidates:
-        cand_file = repo_root / "russell2000_candidates.txt"
-        if cand_file.exists():
-            candidates = [
-                normalize_symbol(x)
-                for x in cand_file.read_text(encoding="utf-8").splitlines()
-                if x.strip()
-            ]
-            candidates = [s for s in dict.fromkeys(candidates) if s not in excl]
-
-    if not candidates:
-        return [], "missing_source"
-
-    end_ts = pd.Timestamp.utcnow().tz_localize(None).normalize() + pd.Timedelta(days=1)
-    start_ts = end_ts - pd.Timedelta(days=lookback_days)
-    scored = []
-    for sym in candidates:
-        try:
-            hist = fetch_history(sym, start_ts, end_ts, retries=1)
-            if len(hist) >= 20:
-                adv20 = float((hist["Close"] * hist["Volume"]).tail(20).mean())
-                if np.isfinite(adv20) and adv20 > 0:
-                    scored.append((sym, adv20))
-        except Exception:
-            continue
-
-    scored.sort(key=lambda item: item[1], reverse=True)
-    top_rows = scored[:top_n]
-    top_syms = [sym for sym, _ in top_rows]
-    if out_dir is not None and top_rows:
-        out_path = Path(out_dir)
-        out_path.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame(top_rows, columns=["ticker", "adv20_usd"]).to_csv(
-            out_path / "russell2000_top100_liquid.csv", index=False
-        )
-    return top_syms, f"adv20_ranked:{len(top_syms)}"
-
 def build_universe(out_dir=None, extra_holdings=None, require_dow=True, require_ndx=True):
     cfg = load_universe_config()
     excluded = set(cfg.get("excluded_from_pool") or SIGNAL_EXCLUDED_FROM_POOL)
     custom = [s for s in cfg.get("custom_tickers", []) if s not in excluded]
     sp500, sp_src = fetch_sp500_tickers()
-    sp400, sp400_src = fetch_sp400_tickers(cfg)
     dow30, dow_src = fetch_dow_tickers()
     ndx100, ndx_src = fetch_nasdaq100_tickers()
-    r2k_top100, r2k_src = fetch_russell2000_top_liquid_tickers(
-        out_dir=out_dir, top_n=RUSSELL2000_TOP_N_LIQUID, cfg=cfg, excluded=excluded
-    )
 
     if require_dow and len(dow30) < 25:
         raise RuntimeError(f"Dow 30 fetch failed ({len(dow30)}, {dow_src})")
     if require_ndx and len(ndx100) < 80:
         raise RuntimeError(f"Nasdaq-100 fetch failed ({len(ndx100)}, {ndx_src})")
 
-    signal_universe = list(dict.fromkeys(custom + sp500 + sp400 + dow30 + ndx100 + r2k_top100))
+    signal_universe = list(dict.fromkeys(custom + sp500 + dow30 + ndx100))
     signal_universe = [s for s in signal_universe if s not in excluded]
     assert len(signal_universe) <= MAX_SIGNAL_UNIVERSE_SIZE, (
         f"Universe unexpectedly large: {len(signal_universe)} > {MAX_SIGNAL_UNIVERSE_SIZE}"
@@ -414,8 +316,8 @@ def build_universe(out_dir=None, extra_holdings=None, require_dow=True, require_
     if out_dir is not None:
         out_path = Path(out_dir)
         out_path.mkdir(parents=True, exist_ok=True)
-        sp_set, sp400_set, dow_set, ndx_set, r2k_set, custom_set = (
-            set(sp500), set(sp400), set(dow30), set(ndx100), set(r2k_top100), set(custom)
+        sp_set, dow_set, ndx_set, custom_set = (
+            set(sp500), set(dow30), set(ndx100), set(custom)
         )
         sig_set, hold_set = set(signal_universe), set(holdings_syms)
         pd.DataFrame({
@@ -424,28 +326,22 @@ def build_universe(out_dir=None, extra_holdings=None, require_dow=True, require_
             "in_holdings": [s in hold_set for s in monitor_universe],
             "in_custom_pool": [s in custom_set for s in monitor_universe],
             "in_sp500": [s in sp_set for s in monitor_universe],
-            "in_sp400": [s in sp400_set for s in monitor_universe],
             "in_dow30": [s in dow_set for s in monitor_universe],
             "in_nasdaq100": [s in ndx_set for s in monitor_universe],
-            "in_russell2000_top100": [s in r2k_set for s in monitor_universe],
         }).to_csv(out_path / "universe_tickers.csv", index=False)
         pd.DataFrame([{
             "custom_count": len(custom_set),
             "sp500_count": len(sp_set), "sp500_source": sp_src,
-            "sp400_count": len(sp400_set), "sp400_source": sp400_src,
             "dow30_count": len(dow_set), "dow30_source": dow_src,
             "ndx100_count": len(ndx_set), "ndx100_source": ndx_src,
-            "r2k_top100_count": len(r2k_set), "r2k_top100_source": r2k_src,
             "signal_universe_total": len(signal_universe),
             "monitor_universe_total": len(monitor_universe),
         }]).to_csv(out_path / "universe_sources.csv", index=False)
 
     return signal_universe, monitor_universe, {
         "sp500_source": sp_src,
-        "sp400_source": sp400_src,
         "dow30_source": dow_src,
         "ndx100_source": ndx_src,
-        "r2k_top100_source": r2k_src,
     }
 
 # ============================================================
