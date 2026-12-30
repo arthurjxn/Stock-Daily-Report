@@ -23,16 +23,13 @@ DISABLE_POSITION_CAPS = True
 FEE_PER_SIDE_USD = 1.5
 SLIPPAGE_BPS = 10.0
 
-# Pre-entry gap execution guard (symmetric: downside + upside chase guard)
+# Pre-entry gap execution guard (restored V10 baseline: downside guard only)
 ENABLE_ENTRY_GAP_GUARD = True
-ENTRY_GAP_HARD_STOP_PCT = -8.0     # <= -8.0%: cancel entry
-ENTRY_GAP_SOFT_PCT = -3.0          # (-8.0%, -3.0%]: scale initial budget
+ENTRY_GAP_HARD_STOP_PCT = -8.0   # <= -8.0%: cancel entry
+ENTRY_GAP_SOFT_PCT = -3.0        # (-8.0%, -3.0%]: scale initial budget
 ENTRY_GAP_SOFT_MULT = 0.50
-ENTRY_GAP_HIGH_SOFT_PCT = 5.0      # [5.0%, 7.0%): reduce chase size
-ENTRY_GAP_HIGH_SOFT_MULT = 0.50
-ENTRY_GAP_HIGH_HARD_PCT = 7.0      # >= 7.0%: cancel chase entry
 
-# Optional drawdown-aware budget throttle (keeps 2023-2026 winners while trimming bear-market MDD)
+# Optional drawdown-aware throttle (disabled in restored V10 baseline)
 ENABLE_DD_THROTTLE = False
 DD_THROTTLE_TRIGGER_PCT = -25.0
 DD_THROTTLE_MULT = 0.50
@@ -47,7 +44,7 @@ GAP_UP_MIN_PCT = 10.0
 GAP_UP_MIN_RVOL = 2.0
 
 ENABLE_PYRAMIDING = True
-PYRAMID_REQUIRE_PROFIT_FOR_GUP = True  # Fix V6 ONDS/AEHR no-gain pyramid defect
+PYRAMID_REQUIRE_PROFIT_FOR_GUP = False
 PYRAMID_MIN_PROFIT_ATR = 1.5
 PYRAMID_STEP_BUDGET_PCT = 0.40
 PYRAMID_MIN_DAYS_GAP = 1
@@ -154,7 +151,7 @@ def trading_days_between(trading_calendar, prev_date_str, curr_date):
     return int(len(cal[(cal > prev_ts) & (cal <= curr_ts)]))
 
 # ============================================================
-# 3. UNIVERSE CONFIG & FETCHERS (WITH HISTORICAL SNAPSHOT SUPPORT)
+# 3. UNIVERSE CONFIG & POINT-IN-TIME YEARLY SNAPSHOTS
 # ============================================================
 def normalize_symbol(sym):
     return str(sym).strip().upper().replace(".", "-")
@@ -172,9 +169,7 @@ def load_universe_config():
         "custom_tickers": [
             normalize_symbol(x) for x in CUSTOM_TICKERS.replace("\n", ",").split(",") if x.strip()
         ],
-        "historical_sp500_2000": [],
-        "historical_ndx100_2000": [],
-        "historical_dow30_2000": [],
+        "yearly_snapshots": {},
     }
     cfg_path = _find_repo_root() / "v10_universe.json"
     if not cfg_path.exists():
@@ -185,11 +180,27 @@ def load_universe_config():
         return default_cfg
     if not isinstance(raw, dict):
         return default_cfg
-    merged = {k: list(v) for k, v in default_cfg.items()}
-    for key in default_cfg:
+
+    merged = {
+        "excluded_from_pool": default_cfg["excluded_from_pool"],
+        "custom_tickers": default_cfg["custom_tickers"],
+        "yearly_snapshots": {},
+    }
+    for key in ("excluded_from_pool", "custom_tickers"):
         val = raw.get(key)
         if isinstance(val, list):
             merged[key] = list(dict.fromkeys(normalize_symbol(x) for x in val if str(x).strip()))
+
+    snaps = raw.get("yearly_snapshots")
+    if isinstance(snaps, dict):
+        for yr, payload in snaps.items():
+            if not isinstance(payload, dict):
+                continue
+            merged["yearly_snapshots"][str(yr)] = {
+                "sp500": list(dict.fromkeys(normalize_symbol(x) for x in payload.get("sp500", []) if str(x).strip())),
+                "ndx100": list(dict.fromkeys(normalize_symbol(x) for x in payload.get("ndx100", []) if str(x).strip())),
+                "dow30": list(dict.fromkeys(normalize_symbol(x) for x in payload.get("dow30", []) if str(x).strip())),
+            }
     return merged
 
 def _http_get_text(url, timeout=25):
@@ -235,10 +246,11 @@ def _extract_constituent_table_tickers(html_text, candidate_cols):
                     best = uniq
     return best if best else _extract_tickers_from_tables(tables, candidate_cols)
 
-def fetch_sp500_tickers(cfg=None):
+def fetch_sp500_tickers(cfg=None, year=None):
     cfg = cfg or load_universe_config()
-    if cfg.get("historical_sp500_2000"):
-        return cfg["historical_sp500_2000"], "snapshot:v10_universe.json:2000"
+    snaps = cfg.get("yearly_snapshots") or {}
+    if year is not None and str(year) in snaps and snaps[str(year)].get("sp500"):
+        return snaps[str(year)]["sp500"], f"snapshot:yearly:{year}"
     try:
         html = _http_get_text("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies")
         syms = _extract_constituent_table_tickers(html, ["symbol"])
@@ -261,10 +273,11 @@ def fetch_sp500_tickers(cfg=None):
             pass
     return [], "failed"
 
-def fetch_dow_tickers(cfg=None):
+def fetch_dow_tickers(cfg=None, year=None):
     cfg = cfg or load_universe_config()
-    if cfg.get("historical_dow30_2000"):
-        return cfg["historical_dow30_2000"], "snapshot:v10_universe.json:2000"
+    snaps = cfg.get("yearly_snapshots") or {}
+    if year is not None and str(year) in snaps and snaps[str(year)].get("dow30"):
+        return snaps[str(year)]["dow30"], f"snapshot:yearly:{year}"
     try:
         html = _http_get_text("https://en.wikipedia.org/wiki/Dow_Jones_Industrial_Average")
         syms = _extract_constituent_table_tickers(html, ["symbol", "ticker"])
@@ -279,10 +292,11 @@ def fetch_dow_tickers(cfg=None):
     ]))
     return fallback, "fallback"
 
-def fetch_nasdaq100_tickers(cfg=None):
+def fetch_nasdaq100_tickers(cfg=None, year=None):
     cfg = cfg or load_universe_config()
-    if cfg.get("historical_ndx100_2000"):
-        return cfg["historical_ndx100_2000"], "snapshot:v10_universe.json:2000"
+    snaps = cfg.get("yearly_snapshots") or {}
+    if year is not None and str(year) in snaps and snaps[str(year)].get("ndx100"):
+        return snaps[str(year)]["ndx100"], f"snapshot:yearly:{year}"
     try:
         html = _http_get_text("https://en.wikipedia.org/wiki/Nasdaq-100")
         syms = _extract_constituent_table_tickers(html, ["ticker", "symbol"])
@@ -312,13 +326,34 @@ def fetch_nasdaq100_tickers(cfg=None):
     ))
     return static_syms, "fallback:static"
 
-def build_universe(out_dir=None, extra_holdings=None, require_dow=True, require_ndx=True):
+def get_active_universe_for_year(cfg, year: int, fallback_symbols=None):
+    excluded = set(cfg.get("excluded_from_pool") or SIGNAL_EXCLUDED_FROM_POOL)
+    custom = [s for s in cfg.get("custom_tickers", []) if s not in excluded]
+    snaps = cfg.get("yearly_snapshots") or {}
+    yr_snap = snaps.get(str(int(year)))
+
+    if isinstance(yr_snap, dict):
+        pooled = (
+            list(yr_snap.get("sp500") or [])
+            + list(yr_snap.get("ndx100") or [])
+            + list(yr_snap.get("dow30") or [])
+            + custom
+        )
+        active = {normalize_symbol(s) for s in pooled if str(s).strip()} - excluded
+        if active:
+            return active, f"snapshot:{year}"
+
+    if fallback_symbols is not None:
+        return {normalize_symbol(s) for s in fallback_symbols} - excluded, "fallback:pool"
+    return set(), "missing"
+
+def build_universe(out_dir=None, extra_holdings=None, require_dow=True, require_ndx=True, year=None):
     cfg = load_universe_config()
     excluded = set(cfg.get("excluded_from_pool") or SIGNAL_EXCLUDED_FROM_POOL)
     custom = [s for s in cfg.get("custom_tickers", []) if s not in excluded]
-    sp500, sp_src = fetch_sp500_tickers(cfg)
-    dow30, dow_src = fetch_dow_tickers(cfg)
-    ndx100, ndx_src = fetch_nasdaq100_tickers(cfg)
+    sp500, sp_src = fetch_sp500_tickers(cfg, year=year)
+    dow30, dow_src = fetch_dow_tickers(cfg, year=year)
+    ndx100, ndx_src = fetch_nasdaq100_tickers(cfg, year=year)
 
     if require_dow and len(dow30) < 25:
         raise RuntimeError(f"Dow 30 fetch failed ({len(dow30)}, {dow_src})")
@@ -351,6 +386,8 @@ def build_universe(out_dir=None, extra_holdings=None, require_dow=True, require_
             "in_nasdaq100": [s in ndx_set for s in monitor_universe],
         }).to_csv(out_path / "universe_tickers.csv", index=False)
         pd.DataFrame([{
+            "snapshot_year": year if year is not None else "latest",
+            "yearly_snapshots_count": len(cfg.get("yearly_snapshots") or {}),
             "custom_count": len(custom_set),
             "sp500_count": len(sp_set), "sp500_source": sp_src,
             "dow30_count": len(dow_set), "dow30_source": dow_src,
@@ -364,6 +401,17 @@ def build_universe(out_dir=None, extra_holdings=None, require_dow=True, require_
         "dow30_source": dow_src,
         "ndx100_source": ndx_src,
     }
+
+def build_yearly_universe_map(years, extra_holdings=None):
+    cfg = load_universe_config()
+    base_sig, base_mon, _ = build_universe(extra_holdings=extra_holdings, year=None)
+    yearly_map = {}
+    sources = {}
+    for y in sorted({int(x) for x in years}):
+        active, src = get_active_universe_for_year(cfg, y, fallback_symbols=base_sig)
+        yearly_map[int(y)] = active
+        sources[int(y)] = src
+    return yearly_map, sources, base_mon
 
 # ============================================================
 # 4. DATA & INDICATORS
@@ -584,12 +632,10 @@ def evaluate_entry_gap_guard(bar_open, prev_close):
     if o is None or o <= 0 or pc is None or pc <= 0:
         return True, 1.0, 0.0
     gap_pct = (o / pc - 1.0) * 100.0
-    if gap_pct <= ENTRY_GAP_HARD_STOP_PCT or gap_pct >= ENTRY_GAP_HIGH_HARD_PCT:
+    if gap_pct <= ENTRY_GAP_HARD_STOP_PCT:
         return False, 0.0, gap_pct
     if gap_pct <= ENTRY_GAP_SOFT_PCT:
         return True, float(ENTRY_GAP_SOFT_MULT), gap_pct
-    if gap_pct >= ENTRY_GAP_HIGH_SOFT_PCT:
-        return True, float(ENTRY_GAP_HIGH_SOFT_MULT), gap_pct
     return True, 1.0, gap_pct
 
 def evaluate_pyramid_add(
@@ -720,16 +766,27 @@ def evaluate_daily_decision(
     }
 
 # ============================================================
-# 6. BACKTEST ENGINE (MATCHING V10-SP500-DJIA-NDX WORKFLOW)
+# 6. BACKTEST ENGINE (POINT-IN-TIME YEARLY UNIVERSE)
 # ============================================================
-def scan_signals_frame(data, regime, vix, start, end):
+def scan_signals_frame(data, regime, vix, start, end, yearly_universe=None):
     start_ts, end_ts = pd.Timestamp(start), pd.Timestamp(end)
+    cfg = load_universe_config()
+    all_syms = set(data.keys())
     rows = []
+
     for symbol, x in data.items():
         if symbol in SIGNAL_EXCLUDED_FROM_POOL:
             continue
         dates = x.index[(x.index >= start_ts) & (x.index < end_ts)]
         for date in dates:
+            yr = int(date.year)
+            if yearly_universe is not None and yr in yearly_universe:
+                active_syms = yearly_universe[yr]
+            else:
+                active_syms, _ = get_active_universe_for_year(cfg, yr, fallback_symbols=all_syms)
+            if active_syms and symbol not in active_syms:
+                continue
+
             state = get_regime_at(regime, date)
             if state == "UNKNOWN":
                 continue
@@ -753,16 +810,29 @@ def scan_signals_frame(data, regime, vix, start, end):
         df["date"] = pd.to_datetime(df["date"])
     return df
 
-def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_CAPITAL, trading_calendar=None):
+def run_backtest_engine(
+    data, regime, vix, start, end,
+    initial_capital=INITIAL_CAPITAL, trading_calendar=None, yearly_universe=None
+):
     start_ts, end_ts = pd.Timestamp(start), pd.Timestamp(end)
-    signals = scan_signals_frame(data, regime, vix, start_ts, end_ts)
+    all_dates = sorted(set().union(*(set(x.index) for x in data.values()))) if data else []
+    years_in_run = sorted({int(d.year) for d in all_dates if start_ts <= d < end_ts})
+
+    if yearly_universe is None:
+        cfg = load_universe_config()
+        all_syms = set(data.keys())
+        yearly_universe = {
+            y: get_active_universe_for_year(cfg, y, fallback_symbols=all_syms)[0]
+            for y in years_in_run
+        }
+
+    signals = scan_signals_frame(data, regime, vix, start_ts, end_ts, yearly_universe=yearly_universe)
 
     signal_map = {}
     if not signals.empty:
         for _, r in signals.sort_values(["date", "ticker"]).iterrows():
             signal_map[(r["ticker"], pd.Timestamp(r["date"]))] = r
 
-    all_dates = sorted(set().union(*(set(x.index) for x in data.values()))) if data else []
     cash = float(initial_capital)
     peak_equity = float(initial_capital)
     open_positions, fills, cycle_trades, equity_rows, eot_rows = [], [], [], [], []
@@ -831,8 +901,10 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
 
     for date in all_dates:
         day_regime = get_regime_at(regime, date)
+        yr_active = yearly_universe.get(int(date.year))
         still_open = []
 
+        # 1) Exits remain active regardless of whether the ticker left this year's index snapshot
         for pos in open_positions:
             x = data[pos["ticker"]]
             if date not in x.index:
@@ -869,11 +941,14 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
         dd_mult = DD_THROTTLE_MULT if (ENABLE_DD_THROTTLE and dd_pct <= DD_THROTTLE_TRIGGER_PCT) else 1.0
         equity_rows.append({"date": date, "equity": mtm, "cash": cash, "open_positions": len(open_positions)})
 
+        # 2) Pyramiding (gated by active yearly universe)
         if ENABLE_PYRAMIDING and day_regime != "RISK_OFF":
             for pos in open_positions:
                 if pos["tranches_bought"] >= (1 + PYRAMID_MAX_ADDS):
                     continue
                 symbol = pos["ticker"]
+                if yr_active and symbol not in yr_active:
+                    continue
                 x = data[symbol]
                 if date not in x.index:
                     continue
@@ -941,8 +1016,11 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
                     "cash_delta_usd": float(cash_delta), "return_pct": 0.0
                 })
 
+        # 3) New entries (gated by active yearly universe)
         candidates = []
         for symbol, x in data.items():
+            if yr_active and symbol not in yr_active:
+                continue
             if date not in x.index:
                 continue
             prev_dates = x.index[x.index < date]
@@ -1093,7 +1171,6 @@ def load_and_validate_holdings(path="holdings_state.json", expected_count=EXPECT
     if expected_count is not None and len(raw) != expected_count:
         raise ValueError(f"Holdings count mismatch: got {len(raw)}, expected {expected_count}")
 
-    cal_set = set(pd.DatetimeIndex(trading_calendar).tz_localize(None).normalize()) if trading_calendar is not None else None
     cleaned = {}
     for raw_key, v in raw.items():
         if not isinstance(raw_key, str) or not raw_key.strip():
