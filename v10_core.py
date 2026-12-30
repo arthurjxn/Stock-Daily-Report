@@ -23,11 +23,19 @@ DISABLE_POSITION_CAPS = True
 FEE_PER_SIDE_USD = 1.5
 SLIPPAGE_BPS = 10.0
 
-# Pre-entry gap execution guard (based on 2000-2026 backtest gap bins)
+# Pre-entry gap execution guard (symmetric: downside + upside chase guard)
 ENABLE_ENTRY_GAP_GUARD = True
-ENTRY_GAP_HARD_STOP_PCT = -8.0   # <= -8.0%: cancel entry
-ENTRY_GAP_SOFT_PCT = -3.0        # (-8.0%, -3.0%]: scale initial budget
+ENTRY_GAP_HARD_STOP_PCT = -8.0     # <= -8.0%: cancel entry
+ENTRY_GAP_SOFT_PCT = -3.0          # (-8.0%, -3.0%]: scale initial budget
 ENTRY_GAP_SOFT_MULT = 0.50
+ENTRY_GAP_HIGH_SOFT_PCT = 5.0      # [5.0%, 7.0%): reduce chase size
+ENTRY_GAP_HIGH_SOFT_MULT = 0.50
+ENTRY_GAP_HIGH_HARD_PCT = 7.0      # >= 7.0%: cancel chase entry
+
+# Optional drawdown-aware budget throttle (keeps 2023-2026 winners while trimming bear-market MDD)
+ENABLE_DD_THROTTLE = False
+DD_THROTTLE_TRIGGER_PCT = -25.0
+DD_THROTTLE_MULT = 0.50
 
 STOP_ATR = 2.5
 RECALC_STOP_ON_PYRAMID = True
@@ -39,6 +47,7 @@ GAP_UP_MIN_PCT = 10.0
 GAP_UP_MIN_RVOL = 2.0
 
 ENABLE_PYRAMIDING = True
+PYRAMID_REQUIRE_PROFIT_FOR_GUP = True  # Fix V6 ONDS/AEHR no-gain pyramid defect
 PYRAMID_MIN_PROFIT_ATR = 1.5
 PYRAMID_STEP_BUDGET_PCT = 0.40
 PYRAMID_MIN_DAYS_GAP = 1
@@ -61,7 +70,7 @@ DEFENSIVE = {"JNJ", "UNH", "CVS", "HRL", "MCD", "WMT", "MO", "VPU", "XOM"}
 
 REQUIRED_INDICATOR_COLS = [
     "close", "open", "high", "low", "rsi", "atr", "atr_pct", "adx", "adx_up",
-    "pdi", "mdi", "ma20", "ma50", "ma200", "ma20_gt_ 50" if False else "ma20_gt_50",
+    "pdi", "mdi", "ma20", "ma50", "ma200", "ma20_gt_50",
     "ma50_up", "rvol", "high20", "close_pos", "bull", "adv20"
 ]
 
@@ -145,7 +154,7 @@ def trading_days_between(trading_calendar, prev_date_str, curr_date):
     return int(len(cal[(cal > prev_ts) & (cal <= curr_ts)]))
 
 # ============================================================
-# 3. UNIVERSE CONFIG & FETCHERS (ZIP 1: CUSTOM + SP500 + DOW30 + NDX100)
+# 3. UNIVERSE CONFIG & FETCHERS (WITH HISTORICAL SNAPSHOT SUPPORT)
 # ============================================================
 def normalize_symbol(sym):
     return str(sym).strip().upper().replace(".", "-")
@@ -163,6 +172,9 @@ def load_universe_config():
         "custom_tickers": [
             normalize_symbol(x) for x in CUSTOM_TICKERS.replace("\n", ",").split(",") if x.strip()
         ],
+        "historical_sp500_2000": [],
+        "historical_ndx100_2000": [],
+        "historical_dow30_2000": [],
     }
     cfg_path = _find_repo_root() / "v10_universe.json"
     if not cfg_path.exists():
@@ -223,7 +235,10 @@ def _extract_constituent_table_tickers(html_text, candidate_cols):
                     best = uniq
     return best if best else _extract_tickers_from_tables(tables, candidate_cols)
 
-def fetch_sp500_tickers():
+def fetch_sp500_tickers(cfg=None):
+    cfg = cfg or load_universe_config()
+    if cfg.get("historical_sp500_2000"):
+        return cfg["historical_sp500_2000"], "snapshot:v10_universe.json:2000"
     try:
         html = _http_get_text("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies")
         syms = _extract_constituent_table_tickers(html, ["symbol"])
@@ -246,7 +261,10 @@ def fetch_sp500_tickers():
             pass
     return [], "failed"
 
-def fetch_dow_tickers():
+def fetch_dow_tickers(cfg=None):
+    cfg = cfg or load_universe_config()
+    if cfg.get("historical_dow30_2000"):
+        return cfg["historical_dow30_2000"], "snapshot:v10_universe.json:2000"
     try:
         html = _http_get_text("https://en.wikipedia.org/wiki/Dow_Jones_Industrial_Average")
         syms = _extract_constituent_table_tickers(html, ["symbol", "ticker"])
@@ -261,7 +279,10 @@ def fetch_dow_tickers():
     ]))
     return fallback, "fallback"
 
-def fetch_nasdaq100_tickers():
+def fetch_nasdaq100_tickers(cfg=None):
+    cfg = cfg or load_universe_config()
+    if cfg.get("historical_ndx100_2000"):
+        return cfg["historical_ndx100_2000"], "snapshot:v10_universe.json:2000"
     try:
         html = _http_get_text("https://en.wikipedia.org/wiki/Nasdaq-100")
         syms = _extract_constituent_table_tickers(html, ["ticker", "symbol"])
@@ -295,9 +316,9 @@ def build_universe(out_dir=None, extra_holdings=None, require_dow=True, require_
     cfg = load_universe_config()
     excluded = set(cfg.get("excluded_from_pool") or SIGNAL_EXCLUDED_FROM_POOL)
     custom = [s for s in cfg.get("custom_tickers", []) if s not in excluded]
-    sp500, sp_src = fetch_sp500_tickers()
-    dow30, dow_src = fetch_dow_tickers()
-    ndx100, ndx_src = fetch_nasdaq100_tickers()
+    sp500, sp_src = fetch_sp500_tickers(cfg)
+    dow30, dow_src = fetch_dow_tickers(cfg)
+    ndx100, ndx_src = fetch_nasdaq100_tickers(cfg)
 
     if require_dow and len(dow30) < 25:
         raise RuntimeError(f"Dow 30 fetch failed ({len(dow30)}, {dow_src})")
@@ -563,10 +584,12 @@ def evaluate_entry_gap_guard(bar_open, prev_close):
     if o is None or o <= 0 or pc is None or pc <= 0:
         return True, 1.0, 0.0
     gap_pct = (o / pc - 1.0) * 100.0
-    if gap_pct <= ENTRY_GAP_HARD_STOP_PCT:
+    if gap_pct <= ENTRY_GAP_HARD_STOP_PCT or gap_pct >= ENTRY_GAP_HIGH_HARD_PCT:
         return False, 0.0, gap_pct
     if gap_pct <= ENTRY_GAP_SOFT_PCT:
         return True, float(ENTRY_GAP_SOFT_MULT), gap_pct
+    if gap_pct >= ENTRY_GAP_HIGH_SOFT_PCT:
+        return True, float(ENTRY_GAP_HIGH_SOFT_MULT), gap_pct
     return True, 1.0, gap_pct
 
 def evaluate_pyramid_add(
@@ -596,7 +619,8 @@ def evaluate_pyramid_add(
     if ref_price is None:
         ref_price = _finite_float_or_none(sig.get("close"))
 
-    if sig.get("signal") != "GAP_UP_PULLBACK":
+    needs_profit_check = (sig.get("signal") != "GAP_UP_PULLBACK") or PYRAMID_REQUIRE_PROFIT_FOR_GUP
+    if needs_profit_check:
         if avg_entry is None or atr_ref is None or atr_ref <= 0:
             return {
                 "status": "CONDITIONAL_DATA_MISSING", "shares": 0, "exec_price": 0.0,
@@ -740,6 +764,7 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
 
     all_dates = sorted(set().union(*(set(x.index) for x in data.values()))) if data else []
     cash = float(initial_capital)
+    peak_equity = float(initial_capital)
     open_positions, fills, cycle_trades, equity_rows, eot_rows = [], [], [], [], []
     pos_seq = 0
 
@@ -839,6 +864,9 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
 
         open_positions = still_open
         mtm = cash + sum(position_market_value_usd(pos, date) for pos in open_positions)
+        peak_equity = max(peak_equity, mtm)
+        dd_pct = ((mtm / peak_equity) - 1.0) * 100.0 if peak_equity > 0 else 0.0
+        dd_mult = DD_THROTTLE_MULT if (ENABLE_DD_THROTTLE and dd_pct <= DD_THROTTLE_TRIGGER_PCT) else 1.0
         equity_rows.append({"date": date, "equity": mtm, "cash": cash, "open_positions": len(open_positions)})
 
         if ENABLE_PYRAMIDING and day_regime != "RISK_OFF":
@@ -860,7 +888,8 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
 
                 bar = x.loc[date]
                 avg_entry = pos["cost_basis_usd"] / max(pos["shares"], 1)
-                if (sig["signal"] != "GAP_UP_PULLBACK") and (
+                needs_profit_check = (sig["signal"] != "GAP_UP_PULLBACK") or PYRAMID_REQUIRE_PROFIT_FOR_GUP
+                if needs_profit_check and (
                     float(bar["open"]) < avg_entry + PYRAMID_MIN_PROFIT_ATR * pos["atr_signal"]
                 ):
                     continue
@@ -868,7 +897,11 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
                 remaining_budget = (mtm * MAX_SYMBOL_BUDGET_PCT) - pos["budget_used_usd"]
                 if remaining_budget <= 0:
                     continue
-                add_budget = min(remaining_budget, mtm * PYRAMID_STEP_BUDGET_PCT, max(0.0, cash - FEE_PER_SIDE_USD))
+                add_budget = min(
+                    remaining_budget,
+                    mtm * PYRAMID_STEP_BUDGET_PCT * dd_mult,
+                    max(0.0, cash - FEE_PER_SIDE_USD)
+                )
 
                 entry_raw = float(bar["open"])
                 atr = float(sig["atr"])
@@ -940,7 +973,7 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
 
             entry = entry_raw * (1 + SLIPPAGE_BPS / 10000.0)
             target_budget = min(
-                mtm * STRONG_INITIAL_BUDGET_PCT * gap_mult,
+                mtm * STRONG_INITIAL_BUDGET_PCT * gap_mult * dd_mult,
                 max(0.0, cash - FEE_PER_SIDE_USD)
             )
             shares = int(target_budget // entry)
