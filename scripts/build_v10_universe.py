@@ -9,11 +9,11 @@ import requests
 SP500_HIST_URLS = [
     (
         "https://raw.githubusercontent.com/fja05680/sp500/master/"
-        "S%26P%20500%20Historical%20Components%20%26%20Changes%20(Updated).csv"
+        "S%26P%20500%20Historical%20Components.csv"
     ),
     (
         "https://raw.githubusercontent.com/fja05680/sp500/master/"
-        "S%26P%20500%20Historical%20Components%20%26%20Changes.csv"
+        "archive/S%26P%20500%20Historical%20Components%20%26%20Changes.csv"
     ),
 ]
 
