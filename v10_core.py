@@ -23,6 +23,12 @@ DISABLE_POSITION_CAPS = True
 FEE_PER_SIDE_USD = 1.5
 SLIPPAGE_BPS = 10.0
 
+# Pre-entry gap execution guard (based on 2000-2026 backtest gap bins)
+ENABLE_ENTRY_GAP_GUARD = True
+ENTRY_GAP_HARD_STOP_PCT = -8.0   # <= -8.0%: cancel entry
+ENTRY_GAP_SOFT_PCT = -3.0        # (-8.0%, -3.0%]: scale initial budget
+ENTRY_GAP_SOFT_MULT = 0.50
+
 STOP_ATR = 2.5
 RECALC_STOP_ON_PYRAMID = True
 ENABLE_TRAILING_STOP = False
@@ -653,6 +659,20 @@ def _finite_float_or_none(val):
         return None
     return f if np.isfinite(f) else None
 
+def evaluate_entry_gap_guard(bar_open, prev_close):
+    if not ENABLE_ENTRY_GAP_GUARD:
+        return True, 1.0, 0.0
+    o = _finite_float_or_none(bar_open)
+    pc = _finite_float_or_none(prev_close)
+    if o is None or o <= 0 or pc is None or pc <= 0:
+        return True, 1.0, 0.0
+    gap_pct = (o / pc - 1.0) * 100.0
+    if gap_pct <= ENTRY_GAP_HARD_STOP_PCT:
+        return False, 0.0, gap_pct
+    if gap_pct <= ENTRY_GAP_SOFT_PCT:
+        return True, float(ENTRY_GAP_SOFT_MULT), gap_pct
+    return True, 1.0, gap_pct
+
 def evaluate_pyramid_add(
     pos, sig, bar_open=None, equity=None, cash=None, day_regime=None,
     current_date=None, trading_calendar=None
@@ -1017,8 +1037,16 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
             if not np.isfinite(entry_raw) or entry_raw <= 0 or not np.isfinite(atr) or atr <= 0:
                 continue
 
+            prev_close = float(bar["prev_close"]) if ("prev_close" in bar and pd.notna(bar["prev_close"])) else float(sig["close"])
+            allow_entry, gap_mult, entry_gap_pct = evaluate_entry_gap_guard(entry_raw, prev_close)
+            if not allow_entry:
+                continue
+
             entry = entry_raw * (1 + SLIPPAGE_BPS / 10000.0)
-            target_budget = min(mtm * STRONG_INITIAL_BUDGET_PCT, max(0.0, cash - FEE_PER_SIDE_USD))
+            target_budget = min(
+                mtm * STRONG_INITIAL_BUDGET_PCT * gap_mult,
+                max(0.0, cash - FEE_PER_SIDE_USD)
+            )
             shares = int(target_budget // entry)
             if shares <= 0:
                 continue
@@ -1044,7 +1072,7 @@ def run_backtest_engine(data, regime, vix, start, end, initial_capital=INITIAL_C
             fills.append({
                 "position_id": pos_id, "ticker": symbol, "signal": sig["signal"],
                 "action": "ENTRY", "exit_reason": "", "date": date, "regime": day_regime,
-                "gap_pct": float(bar["gap_pct"]) if pd.notna(bar["gap_pct"]) else 0.0,
+                "gap_pct": float(entry_gap_pct),
                 "shares": int(shares), "price": float(entry), "avg_entry": float(entry),
                 "gross_pnl_usd": 0.0, "fees_usd": float(FEE_PER_SIDE_USD), "net_pnl": float(-FEE_PER_SIDE_USD),
                 "cash_delta_usd": float(cash_delta), "return_pct": 0.0
