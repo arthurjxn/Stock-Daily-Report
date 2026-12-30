@@ -3,9 +3,13 @@
   "updated_at": "2026-12-30",
   "excluded_from_pool": ["SPY", "QQQ", "VOO", "DIA"],
   "custom_tickers": [
-    "UNH", "GOOG", "MCD", "COHR", "ASTH", "POET",
-    "MIRM", "HRL", "NVO", "IREN", "FN", "VSH",
-    "RKLB", "AEHR", "MRNA", "OKLO", "CRDO"
+    "UNH", "GOOG", "MCD", "COHR", "ASTH", "HRL", "MIRM", "NVO", "POET",
+    "CVS", "VSH", "IREN", "FN", "AAPL", "AEHR", "RKLB", "MSTR", "BAC",
+    "EVAX", "OMDA", "NOK", "ONDS", "CRDO", "RMBS", "CMPX", "ACMR", "GRCE",
+    "SOUN", "XE", "OKLO", "VPU", "RKLX", "POEL", "AGLT", "STX", "TER",
+    "TEVA", "WDNA", "ANT", "BE", "MRNA", "MO", "MU", "SNOW", "CRM",
+    "META", "AVGO", "MSFT", "LLY", "TSLA", "WMT", "V", "JPM", "XOM",
+    "JNJ", "CSCO"
   ],
   "sp400_fallback": [
     "AA", "AAL", "AAON", "ACI", "ACM", "ADC", "AEIS"
