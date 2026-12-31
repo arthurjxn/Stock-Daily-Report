@@ -15,6 +15,10 @@ on:
         description: "Send report even if today is not an NYSE trading day"
         required: false
         default: "false"
+      cash_usd:
+        description: "Available cash (USD) to size new buy recommendations"
+        required: false
+        default: "0"
   schedule:
     # SGT 21:00 (UTC+8) = UTC 13:00, Mon-Fri (NYSE holiday guard runs inside Python)
     - cron: "0 13 * * 1-5"
@@ -44,11 +48,13 @@ jobs:
           HOLDINGS_PATH: ${{ inputs.holdings_path || 'holdings_state.json' }}
           LOOKBACK_DAYS: ${{ inputs.lookback_days || '420' }}
           FORCE_SEND: ${{ inputs.force_send || 'false' }}
+          CASH_USD: ${{ inputs.cash_usd || '0' }}
           GMAIL_USER: ${{ secrets.GMAIL_USER }}
           GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
           REPORT_TO_EMAIL: ${{ secrets.REPORT_TO_EMAIL }}
         run: |
           python - <<'PY'
+          from collections import Counter
           import html
           import os
           import smtplib
@@ -66,6 +72,11 @@ jobs:
           lookback = int(os.environ.get("LOOKBACK_DAYS", "420"))
           event_name = os.environ.get("EVENT_NAME", "")
           force_send = os.environ.get("FORCE_SEND", "false").lower() == "true"
+          raw_cash = os.environ.get("CASH_USD", "0").strip()
+          try:
+              available_cash = float(raw_cash) if raw_cash else 0.0
+          except ValueError:
+              available_cash = 0.0
 
           now_utc = pd.Timestamp.now("UTC")
           now_sgt = now_utc.tz_convert(ZoneInfo("Asia/Singapore"))
@@ -213,27 +224,109 @@ jobs:
               })
 
           cand_rows = []
+          gate_counter = Counter()
+          near_misses = []
           for sym in signal_universe:
               if sym in holdings:
                   continue
               x = ind_map.get(sym)
               if x is None or x.empty:
+                  gate_counter["NO_MARKET_DATA"] += 1
                   continue
               last_d = x.index[-1]
+              row = x.loc[last_d]
               reg_val = core.get_regime_at_close(regime, last_d)
               pv = vix_series.loc[vix_series.index <= last_d] if not vix_series.empty else pd.Series(dtype=float)
               vix_val = float(pv.iloc[-1]) if not pv.empty else float("nan")
-              dec = core.evaluate_daily_decision(sym, x.loc[last_d], reg_val, vix_val, holding_state=None, can_signal=True)
+              dec = core.evaluate_daily_decision(sym, row, reg_val, vix_val, holding_state=None, can_signal=True)
               if dec["action"] == "NEW_BUY_CANDIDATE":
                   cand_rows.append({
                       "ticker": sym, "date": last_d.strftime("%Y-%m-%d"),
                       "signal": dec["signal"], "regime": reg_val, "reason": dec["reason"],
+                      "close": float(row["close"]), "atr": float(row["atr"]) if pd.notna(row["atr"]) else np.nan,
+                      "adv_usd": float(row["adv20"]) if pd.notna(row["adv20"]) else 0.0,
                   })
+              else:
+                  if not core.is_row_valid_for_signal(row):
+                      gate_counter["INVALID_ROW_OR_LOW_ADV"] += 1
+                      continue
+                  if reg_val == "RISK_OFF" or (pd.notna(vix_val) and vix_val >= 30):
+                      gate_counter["REGIME_OR_VIX_BLOCK"] += 1
+                      continue
+                  if bool(row.get("gap_up_pullback", False)):
+                      gate_counter["PASSED_GAP_UP_PULLBACK"] += 1
+                      continue
+                  failed = []
+                  if float(row["atr_pct"]) > core.MAX_ATR_PCT_NON_DEFENSIVE and sym not in core.DEFENSIVE:
+                      failed.append("atr_pct")
+                  if float(row["adv20"]) < core.BREAKOUT_MIN_ADV_USD:
+                      failed.append("adv20")
+                  if not (float(row["close"]) > float(row["ma50"]) and bool(row["ma50_up"]) and float(row["close"]) >= float(row["ma200"])):
+                      failed.append("trend_ma")
+                  if not (float(row["close"]) > float(row["high20"])):
+                      failed.append("high20")
+                  if not (float(row["pdi"]) > float(row["mdi"])):
+                      failed.append("di")
+                  if not (float(row["rvol"]) >= core.BREAKOUT_MIN_RVOL):
+                      failed.append("rvol")
+                  if not (core.BREAKOUT_MIN_ADX <= float(row["adx"]) <= 45.0 and bool(row["adx_up"])):
+                      failed.append("adx")
+                  if not (float(row["rsi"]) <= 68.0):
+                      failed.append("rsi<=68")
+                  if not (float(row["close_pos"]) >= core.BREAKOUT_MIN_CLOSE_POS):
+                      failed.append("close_pos")
+                  for g in failed:
+                      gate_counter[f"FAIL_{g}"] += 1
+                  if len(failed) <= 2:
+                      near_misses.append({
+                          "ticker": sym, "failed_gates": ",".join(failed),
+                          "adx": round(float(row["adx"]), 1), "rsi": round(float(row["rsi"]), 1),
+                          "rvol": round(float(row["rvol"]), 2),
+                      })
 
           h_df = pd.DataFrame(holdings_rows)
-          c_df = pd.DataFrame(cand_rows, columns=["ticker", "date", "signal", "regime", "reason"])
+          c_df = pd.DataFrame(cand_rows, columns=["ticker", "date", "signal", "regime", "reason", "close", "atr", "adv_usd"])
           h_df.to_csv(out / "holdings_decisions.csv", index=False)
           c_df.to_csv(out / "buy_candidates.csv", index=False)
+
+          diag_rows = [{"gate": k, "count": v} for k, v in gate_counter.most_common()]
+          pd.DataFrame(diag_rows, columns=["gate", "count"]).to_csv(out / "buy_gate_diagnostics.csv", index=False)
+
+          rec_cols = [
+              "ticker", "signal", "ref_close", "exec_price", "shares",
+              "notional_usd", "fee_usd", "total_cost_usd", "ref_stop", "remaining_cash_after"
+          ]
+          rec_rows = []
+          cash_left = max(0.0, available_cash)
+          slots_left = max(0, core.MAX_OPEN_POSITIONS - len(holdings))
+          if not c_df.empty and cash_left > core.FEE_PER_SIDE_USD and slots_left > 0:
+              total_eq = total_mv + cash_left
+              slip_mult = 1.0 + core.SLIPPAGE_BPS / 10000.0
+              for _, r in c_df.sort_values(["signal", "adv_usd"], ascending=[True, False]).iterrows():
+                  if len(rec_rows) >= slots_left or cash_left <= core.FEE_PER_SIDE_USD:
+                      break
+                  px = float(r["close"])
+                  if px <= 0:
+                      continue
+                  exec_px = px * slip_mult
+                  budget = min(total_eq * core.STRONG_INITIAL_BUDGET_PCT, cash_left - core.FEE_PER_SIDE_USD)
+                  shares = int(budget // exec_px)
+                  if shares <= 0:
+                      continue
+                  notional = shares * exec_px
+                  total_cost = notional + core.FEE_PER_SIDE_USD
+                  if total_cost > cash_left:
+                      continue
+                  cash_left -= total_cost
+                  ref_stop = round(px - core.STOP_ATR * float(r["atr"]), 2) if pd.notna(r["atr"]) else None
+                  rec_rows.append({
+                      "ticker": r["ticker"], "signal": r["signal"], "ref_close": round(px, 2),
+                      "exec_price": round(exec_px, 2), "shares": shares, "notional_usd": round(notional, 2),
+                      "fee_usd": round(core.FEE_PER_SIDE_USD, 2), "total_cost_usd": round(total_cost, 2),
+                      "ref_stop": ref_stop, "remaining_cash_after": round(cash_left, 2),
+                  })
+          rec_df = pd.DataFrame(rec_rows, columns=rec_cols)
+          rec_df.to_csv(out / "buy_recommendations.csv", index=False)
 
           data_date_str = max(as_of_dates).strftime("%Y-%m-%d") if as_of_dates else today.strftime("%Y-%m-%d")
           vix_str = f"{vix_latest:.2f}" if np.isfinite(vix_latest) else "N/A"
@@ -241,8 +334,8 @@ jobs:
 
           text_lines = [
               f"V10-SP500-DJIA-NDX 每日交易指引 ({data_date_str})",
-              f"生成时间: {gen_sgt} | SPY: {spy_regime} | VIX: {vix_str} | 持仓市值: ${total_mv:,.2f}",
-              f"持仓汇总: 卖出 {sell_count} | 可加仓 {pyr_ok_count} | 不动 {hold_count} | 新买点 {len(c_df)}",
+              f"生成时间: {gen_sgt} | SPY: {spy_regime} | VIX: {vix_str} | 持仓市值: ${total_mv:,.2f} | 输入现金: ${available_cash:,.2f}",
+              f"持仓汇总: 卖出 {sell_count} | 可加仓 {pyr_ok_count} | 不动 {hold_count} | 新买点 {len(c_df)} | 建议下单 {len(rec_df)}",
               f"缺止损: {missing_stop_count} | 数据错误: {len(errors)} | 日期未对齐持仓: {unaligned_count}",
               "",
           ]
@@ -252,6 +345,16 @@ jobs:
               text_lines.append(
                   f"{r['ticker']} | {r['action_txt']} | {r['qty']} | {r['cost']:.3f} | {c_str} | {p_str} | {r['stop_txt']} | {r['tranches']} | {r['reason']}"
               )
+          if c_df.empty and diag_rows:
+              text_lines.append("")
+              text_lines.append("0 买点卡点统计: " + ", ".join(f"{x['gate']}={x['count']}" for x in diag_rows[:8]))
+          if not rec_df.empty:
+              text_lines.append("")
+              text_lines.append("现金仓位建议:")
+              for _, rr in rec_df.iterrows():
+                  text_lines.append(
+                      f"{rr['ticker']} | {rr['signal']} | {rr['shares']}股 | 约${rr['total_cost_usd']:,.2f} | 参考止损 {rr['ref_stop']}"
+                  )
           text_body = "\n".join(text_lines)
           (out / "report.txt").write_text(text_body, encoding="utf-8")
           print(text_body)
@@ -282,8 +385,9 @@ jobs:
               )
 
           if c_df.empty:
-              cand_html = "<p style='color:#6b7280;font-size:13px;'>无新买点</p>"
-          else:
+              diag_txt = ", ".join(f"{x['gate']}={x['count']}" for x in diag_rows[:8]) if diag_rows else "无"
+              cand_html = f"<p style='color:#6b7280;font-size:13px;'>无新买点（卡点统计：{html.escape(diag_txt)}）</p>"
+          elif rec_df.empty:
               c_rows = "".join(
                   f"<tr><td style='padding:6px;border:1px solid #d1d5db;'>{html.escape(x['ticker'])}</td>"
                   f"<td style='padding:6px;border:1px solid #d1d5db;'>{html.escape(x['signal'])}</td>"
@@ -292,19 +396,35 @@ jobs:
                   for _, x in c_df.iterrows()
               )
               cand_html = (
+                  f"<p style='color:#6b7280;font-size:13px;'>当前输入现金 ${available_cash:,.2f} 不足或仓位数已达上限，暂无可下单建议。</p>"
                   "<table style='border-collapse:collapse;width:100%;font-size:13px;'>"
                   "<tr style='background:#f3f4f6;'><th>代码</th><th>信号</th><th>状态</th><th>说明</th></tr>"
                   f"{c_rows}</table>"
+              )
+          else:
+              r_rows = "".join(
+                  f"<tr><td style='padding:6px;border:1px solid #d1d5db;'>{html.escape(str(x['ticker']))}</td>"
+                  f"<td style='padding:6px;border:1px solid #d1d5db;'>{html.escape(str(x['signal']))}</td>"
+                  f"<td style='padding:6px;border:1px solid #d1d5db;text-align:right;'>{x['ref_close']:.2f}</td>"
+                  f"<td style='padding:6px;border:1px solid #d1d5db;text-align:right;'>{x['shares']}</td>"
+                  f"<td style='padding:6px;border:1px solid #d1d5db;text-align:right;'>${x['total_cost_usd']:,.2f}</td>"
+                  f"<td style='padding:6px;border:1px solid #d1d5db;text-align:right;'>{x['ref_stop'] if x['ref_stop'] is not None else 'N/A'}</td></tr>"
+                  for _, x in rec_df.iterrows()
+              )
+              cand_html = (
+                  "<table style='border-collapse:collapse;width:100%;font-size:13px;'>"
+                  "<tr style='background:#f3f4f6;'><th>代码</th><th>信号</th><th>参考价</th><th>建议股数</th><th>预估占用</th><th>参考止损</th></tr>"
+                  f"{r_rows}</table>"
               )
 
           html_body = f"""<!DOCTYPE html>
           <html><body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#111827;margin:0;padding:16px;">
             <h2 style="margin:0 0 8px 0;">V10-SP500-DJIA-NDX 每日交易指引 ({html.escape(data_date_str)})</h2>
             <p style="margin:4px 0;font-size:13px;color:#374151;">
-              生成时间: {html.escape(gen_sgt)} | SPY: <b>{html.escape(str(spy_regime))}</b> | VIX: <b>{html.escape(vix_str)}</b> | 持仓市值: <b>${total_mv:,.2f}</b>
+              生成时间: {html.escape(gen_sgt)} | SPY: <b>{html.escape(str(spy_regime))}</b> | VIX: <b>{html.escape(vix_str)}</b> | 持仓市值: <b>${total_mv:,.2f}</b> | 输入现金: <b>${available_cash:,.2f}</b>
             </p>
             <p style="margin:4px 0;font-size:13px;color:#374151;">
-              持仓汇总: 卖出 {sell_count} | 可加仓 {pyr_ok_count} | 不动 {hold_count} | 新买点 {len(c_df)}
+              持仓汇总: 卖出 {sell_count} | 可加仓 {pyr_ok_count} | 不动 {hold_count} | 新买点 {len(c_df)} | 建议下单 {len(rec_df)}
             </p>
             <p style="margin:4px 0 14px 0;font-size:12px;color:#6b7280;">
               数据源: {html.escape(str(sources))} | 缺止损: {missing_stop_count} | 数据错误: {len(errors)} | 日期未对齐持仓: {unaligned_count}
