@@ -16,16 +16,20 @@ import yfinance as yf
 # ============================================================
 EXPECTED_HOLDINGS_COUNT = 35
 INITIAL_CAPITAL = 50000.0
-STRONG_INITIAL_BUDGET_PCT = 0.60
-MAX_SYMBOL_BUDGET_PCT = 1.00
-DISABLE_POSITION_CAPS = True
+STRONG_INITIAL_BUDGET_PCT = 0.40
+MAX_SYMBOL_BUDGET_PCT = 0.50
+DISABLE_POSITION_CAPS = False
 
-# RISK_OFF 分级仓位与趋势确认加仓参数
-ENABLE_RISK_OFF_PROBE = True
-RISK_OFF_VIX_CAP = 30.0
-RISK_OFF_INITIAL_BUDGET_PCT = 0.15
-RISK_OFF_PYRAMID_STEP_BUDGET_PCT = 0.15
-RISK_OFF_MAX_SYMBOL_BUDGET_PCT = 0.35
+# RISK_OFF 硬拦截与分级加仓参数（恢复新开仓拦截，仅保留高浮盈+强趋势确认加仓）
+ENABLE_RISK_OFF_PROBE = False
+RISK_OFF_VIX_CAP = 25.0
+RISK_OFF_INITIAL_BUDGET_PCT = 0.0
+ENABLE_RISK_OFF_PYRAMID = True
+RISK_OFF_PYRAMID_MIN_PNL_PCT = 8.0
+RISK_OFF_PYRAMID_MIN_ADX = 25.0
+RISK_OFF_PYRAMID_STEP_BUDGET_PCT = 0.10
+RISK_OFF_MAX_SYMBOL_BUDGET_PCT = 0.25
+RISK_OFF_MAX_TRANCHES = 2
 RISK_OFF_STOP_ATR = 2.0
 RISK_OFF_REQUIRE_TREND_FOR_PYRAMID = True
 
@@ -38,7 +42,7 @@ ENTRY_GAP_HARD_STOP_PCT = -8.0   # <= -8.0%: cancel entry
 ENTRY_GAP_SOFT_PCT = -3.0        # (-8.0%, -3.0%]: scale initial budget
 ENTRY_GAP_SOFT_MULT = 0.50
 
-# Optional drawdown-aware throttle (disabled in restored V10 baseline)
+# Optional drawdown-aware throttle
 ENABLE_DD_THROTTLE = False
 DD_THROTTLE_TRIGGER_PCT = -25.0
 DD_THROTTLE_MULT = 0.50
@@ -55,7 +59,7 @@ GAP_UP_MIN_RVOL = 2.0
 ENABLE_PYRAMIDING = True
 PYRAMID_REQUIRE_PROFIT_FOR_GUP = False
 PYRAMID_MIN_PROFIT_ATR = 1.5
-PYRAMID_STEP_BUDGET_PCT = 0.40
+PYRAMID_STEP_BUDGET_PCT = 0.25
 PYRAMID_MIN_DAYS_GAP = 1
 PYRAMID_MIN_TRADING_DAYS_GAP = 1
 PYRAMID_MAX_ADDS = 2
@@ -67,7 +71,9 @@ BREAKOUT_MIN_ADV_USD = 10_000_000
 BREAKOUT_MIN_RVOL = 1.5
 BREAKOUT_MIN_ADX = 25.0
 BREAKOUT_MIN_CLOSE_POS = 0.70
-MAX_OPEN_POSITIONS = None
+MAX_OPEN_POSITIONS = 8
+
+MIN_TRADE_NOTIONAL_FOR_STATS = 100.0
 
 PROXY_SYMBOL = "SPY"
 SIGNAL_EXCLUDED_FROM_POOL = {"SPY", "QQQ", "VOO", "DIA"}
@@ -583,7 +589,7 @@ def is_stock_trend_confirmed(row):
         return False
     if not all(np.isfinite(v) for v in (close, ma50, ma200, pdi, mdi, adx)):
         return False
-    return (close > ma50) and ma50_up and (close >= ma200) and (pdi > mdi) and (adx >= BREAKOUT_MIN_ADX)
+    return (close > ma50) and ma50_up and (close >= ma200) and (pdi > mdi) and (adx >= RISK_OFF_PYRAMID_MIN_ADX)
 
 def classify_buy_signal(symbol, z, regime_state, vix):
     if symbol in SIGNAL_EXCLUDED_FROM_POOL:
@@ -598,13 +604,14 @@ def classify_buy_signal(symbol, z, regime_state, vix):
         return None
 
     is_risk_off = regime_state == "RISK_OFF"
+    # 硬拦截：RISK_OFF 下禁止新开仓探针
     if is_risk_off and not ENABLE_RISK_OFF_PROBE:
         return None
-    if STRICT_UPTREND_ONLY and regime_state != "UPTREND" and not is_risk_off:
+    if STRICT_UPTREND_ONLY and regime_state != "UPTREND":
         return None
 
     stop_mult = RISK_OFF_STOP_ATR if is_risk_off else STOP_ATR
-    size_mult = RISK_OFF_INITIAL_BUDGET_PCT / STRONG_INITIAL_BUDGET_PCT if is_risk_off else 1.0
+    size_mult = (RISK_OFF_INITIAL_BUDGET_PCT / STRONG_INITIAL_BUDGET_PCT) if (is_risk_off and STRONG_INITIAL_BUDGET_PCT > 0) else 1.0
 
     if ENABLE_GAP_UP_PULLBACK and bool(z["gap_up_pullback"]):
         return ("GAP_UP_PULLBACK", stop_mult, size_mult, True)
@@ -674,35 +681,47 @@ def evaluate_pyramid_add(
 ):
     if not ENABLE_PYRAMIDING:
         return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "PYRAMIDING_DISABLED"}
-    if int(pos.get("tranches_bought", 1)) >= (1 + PYRAMID_MAX_ADDS):
+    tranches = int(pos.get("tranches_bought", 1))
+    if tranches >= (1 + PYRAMID_MAX_ADDS):
         return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "MAX_ADDS_REACHED"}
-    if not sig or not sig.get("signal"):
-        return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "NO_TECH_BUY_SIGNAL"}
-
-    is_risk_off = day_regime == "RISK_OFF"
-    if is_risk_off and RISK_OFF_REQUIRE_TREND_FOR_PYRAMID:
-        if row is None or not is_stock_trend_confirmed(row):
-            return {
-                "status": "BLOCKED", "shares": 0, "exec_price": 0.0,
-                "new_stop": None, "reason": "RISK_OFF_STOCK_TREND_NOT_CONFIRMED"
-            }
 
     avg_entry = _finite_float_or_none(pos.get("cost"))
     if avg_entry is None and float(pos.get("shares", 0) or 0) > 0 and pos.get("cost_basis_usd") is not None:
         avg_entry = _finite_float_or_none(float(pos["cost_basis_usd"]) / float(pos["shares"]))
 
+    ref_price = _finite_float_or_none(bar_open)
+    if ref_price is None:
+        ref_price = _finite_float_or_none((sig or {}).get("close"))
+
+    is_risk_off = day_regime == "RISK_OFF"
+    if is_risk_off:
+        if not ENABLE_RISK_OFF_PYRAMID:
+            return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "RISK_OFF_PYRAMID_DISABLED"}
+        if tranches >= RISK_OFF_MAX_TRANCHES:
+            return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "RISK_OFF_MAX_TRANCHES"}
+        if RISK_OFF_REQUIRE_TREND_FOR_PYRAMID and (row is None or not is_stock_trend_confirmed(row)):
+            return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "RISK_OFF_STOCK_TREND_NOT_CONFIRMED"}
+        if avg_entry is None or avg_entry <= 0 or ref_price is None:
+            return {"status": "CONDITIONAL_DATA_MISSING", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "MISSING_COST_OR_PRICE_FOR_RISK_OFF_PNL"}
+        pnl_pct = (ref_price / avg_entry - 1.0) * 100.0
+        if pnl_pct < RISK_OFF_PYRAMID_MIN_PNL_PCT:
+            return {
+                "status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None,
+                "reason": f"RISK_OFF_PNL_BELOW_{RISK_OFF_PYRAMID_MIN_PNL_PCT:.1f}% ({pnl_pct:.2f}%)"
+            }
+    else:
+        if not sig or not sig.get("signal"):
+            return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "NO_TECH_BUY_SIGNAL"}
+
     atr_ref = _finite_float_or_none(pos.get("entry_atr"))
     if atr_ref is None:
         atr_ref = _finite_float_or_none(pos.get("atr_signal"))
     if atr_ref is None:
-        atr_ref = _finite_float_or_none(sig.get("atr"))
+        atr_ref = _finite_float_or_none((sig or {}).get("atr"))
 
-    ref_price = _finite_float_or_none(bar_open)
-    if ref_price is None:
-        ref_price = _finite_float_or_none(sig.get("close"))
-
-    needs_profit_check = (sig.get("signal") != "GAP_UP_PULLBACK") or PYRAMID_REQUIRE_PROFIT_FOR_GUP
-    if needs_profit_check:
+    sig_name = (sig or {}).get("signal") or "TREND_CONFIRMED"
+    needs_profit_check = (sig_name != "GAP_UP_PULLBACK") or PYRAMID_REQUIRE_PROFIT_FOR_GUP
+    if (not is_risk_off) and needs_profit_check:
         if avg_entry is None or atr_ref is None or atr_ref <= 0:
             return {
                 "status": "CONDITIONAL_DATA_MISSING", "shares": 0, "exec_price": 0.0,
@@ -721,7 +740,7 @@ def evaluate_pyramid_add(
             }
 
     cur_stop = _finite_float_or_none(pos.get("stop"))
-    atr_new = _finite_float_or_none(sig.get("atr"))
+    atr_new = _finite_float_or_none((sig or {}).get("atr"))
     stop_mult = RISK_OFF_STOP_ATR if is_risk_off else STOP_ATR
     new_stop = None
     if cur_stop is not None and avg_entry is not None and atr_new is not None and atr_new > 0:
@@ -730,7 +749,7 @@ def evaluate_pyramid_add(
     return {
         "status": "ELIGIBLE", "shares": 0, "exec_price": 0.0,
         "new_stop": new_stop,
-        "reason": f"{'RISK_OFF_TREND_CONFIRMED_' if is_risk_off else ''}TECH_SIGNAL_{sig['signal']}_ATR_OK"
+        "reason": f"{'RISK_OFF_TREND_CONFIRMED_HIGH_PNL_' if is_risk_off else ''}TECH_SIGNAL_{sig_name}_ATR_OK"
     }
 
 def evaluate_daily_decision(
@@ -774,7 +793,7 @@ def evaluate_daily_decision(
             "reason": "收盘 < MA50 且 MA50 拐头向下（优先于加仓）"
         }
 
-    if buy_sig or (regime_state == "RISK_OFF" and is_stock_trend_confirmed(row)):
+    if buy_sig or (regime_state == "RISK_OFF" and ENABLE_RISK_OFF_PYRAMID and is_stock_trend_confirmed(row)):
         acct = account_state or {}
         pos_view = {
             "shares": holding_state["qty"],
@@ -790,8 +809,8 @@ def evaluate_daily_decision(
         sig_name = buy_sig[0] if buy_sig else "TREND_CONFIRMED"
         pyr = evaluate_pyramid_add(
             pos_view, {"signal": sig_name, "atr": atr, "close": c},
-            bar_open=acct.get("bar_open"), equity=acct.get("equity"),
-            cash=acct.get("cash"), day_regime=regime_state,
+            bar_open=acct.get("bar_open") if acct.get("bar_open") is not None else c,
+            equity=acct.get("equity"), cash=acct.get("cash"), day_regime=regime_state,
             current_date=current_date, trading_calendar=trading_calendar, row=row
         )
         return {
@@ -986,7 +1005,7 @@ def run_backtest_engine(
         dd_mult = DD_THROTTLE_MULT if (ENABLE_DD_THROTTLE and dd_pct <= DD_THROTTLE_TRIGGER_PCT) else 1.0
         equity_rows.append({"date": date, "equity": mtm, "cash": cash, "open_positions": len(open_positions)})
 
-        # 2) Pyramiding (RISK_OFF 下需个股趋势确认且受更严仓位上限约束)
+        # 2) Pyramiding（RISK_OFF 仅允许高浮盈 + 强趋势确认 + 更严仓位/批数上限）
         if ENABLE_PYRAMIDING:
             for pos in open_positions:
                 if pos["tranches_bought"] >= (1 + PYRAMID_MAX_ADDS):
@@ -1004,9 +1023,20 @@ def run_backtest_engine(
                 bar = x.loc[date]
                 prev_row = x.loc[prev_dates[-1]]
                 sig = signal_map.get((symbol, prev_dates[-1]))
+                avg_entry = pos["cost_basis_usd"] / max(pos["shares"], 1)
+                entry_raw = float(bar["open"])
+                if not np.isfinite(entry_raw) or entry_raw <= 0:
+                    continue
 
                 if is_risk_off:
+                    if not ENABLE_RISK_OFF_PYRAMID:
+                        continue
+                    if pos["tranches_bought"] >= RISK_OFF_MAX_TRANCHES:
+                        continue
                     if RISK_OFF_REQUIRE_TREND_FOR_PYRAMID and not is_stock_trend_confirmed(prev_row):
+                        continue
+                    pnl_pct = (entry_raw / avg_entry - 1.0) * 100.0 if avg_entry > 0 else -999.0
+                    if pnl_pct < RISK_OFF_PYRAMID_MIN_PNL_PCT:
                         continue
                     sig_name = sig["signal"] if sig is not None else "TREND_CONFIRMED"
                     atr = float(sig["atr"]) if sig is not None else float(prev_row["atr"])
@@ -1025,10 +1055,9 @@ def run_backtest_engine(
                 if (pos["days"] - pos["last_add_day"]) < PYRAMID_MIN_DAYS_GAP:
                     continue
 
-                avg_entry = pos["cost_basis_usd"] / max(pos["shares"], 1)
                 needs_profit_check = (sig_name != "GAP_UP_PULLBACK") or PYRAMID_REQUIRE_PROFIT_FOR_GUP
-                if needs_profit_check and (
-                    float(bar["open"]) < avg_entry + PYRAMID_MIN_PROFIT_ATR * pos["atr_signal"]
+                if (not is_risk_off) and needs_profit_check and (
+                    entry_raw < avg_entry + PYRAMID_MIN_PROFIT_ATR * pos["atr_signal"]
                 ):
                     continue
 
@@ -1041,8 +1070,7 @@ def run_backtest_engine(
                     max(0.0, cash - FEE_PER_SIDE_USD)
                 )
 
-                entry_raw = float(bar["open"])
-                if not np.isfinite(entry_raw) or entry_raw <= 0 or not np.isfinite(atr) or atr <= 0:
+                if not np.isfinite(atr) or atr <= 0:
                     continue
                 entry = entry_raw * (1 + SLIPPAGE_BPS / 10000.0)
                 shares_add = int(add_budget // entry)
@@ -1078,7 +1106,10 @@ def run_backtest_engine(
                     "cash_delta_usd": float(cash_delta), "return_pct": 0.0
                 })
 
-        # 3) New entries (取消 MAX_OPEN_POSITIONS 限制；RISK_OFF 强信号按小仓位试探)
+        # 3) New entries（恢复 MAX_OPEN_POSITIONS 上限；RISK_OFF 硬拦截不建仓）
+        if is_risk_off and not ENABLE_RISK_OFF_PROBE:
+            continue
+
         candidates = []
         for symbol, x in data.items():
             if yr_active and symbol not in yr_active:
@@ -1114,14 +1145,9 @@ def run_backtest_engine(
                 continue
 
             entry = entry_raw * (1 + SLIPPAGE_BPS / 10000.0)
-            if is_risk_off:
-                base_budget = mtm * RISK_OFF_INITIAL_BUDGET_PCT
-                max_sym_budget = mtm * RISK_OFF_MAX_SYMBOL_BUDGET_PCT
-                stop_mult = float(sig.get("stop_atr", RISK_OFF_STOP_ATR))
-            else:
-                base_budget = mtm * STRONG_INITIAL_BUDGET_PCT * float(sig.get("qty_factor", 1.0))
-                max_sym_budget = mtm * MAX_SYMBOL_BUDGET_PCT
-                stop_mult = float(sig.get("stop_atr", STOP_ATR))
+            base_budget = mtm * STRONG_INITIAL_BUDGET_PCT * float(sig.get("qty_factor", 1.0))
+            max_sym_budget = mtm * MAX_SYMBOL_BUDGET_PCT
+            stop_mult = float(sig.get("stop_atr", STOP_ATR))
 
             target_budget = min(
                 base_budget * gap_mult * dd_mult,
@@ -1207,7 +1233,11 @@ def run_backtest_engine(
     }
     return signals, fills_df, trades_df, equity_df, pd.DataFrame(eot_rows), recon
 
-def summarize_trades(group):
+def summarize_trades(group, min_notional=MIN_TRADE_NOTIONAL_FOR_STATS):
+    if min_notional is not None and "total_bought_usd" in group.columns:
+        filtered = group[group["total_bought_usd"] >= float(min_notional)]
+        if not filtered.empty:
+            group = filtered
     r = group["return_pct"].dropna()
     wins, losses = r[r > 0], r[r <= 0]
     gp = group.loc[group["net_pnl"] > 0, "net_pnl"].sum()
