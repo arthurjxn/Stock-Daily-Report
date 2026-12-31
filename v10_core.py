@@ -53,7 +53,7 @@ RECALC_STOP_ON_PYRAMID = True
 # ============================================================
 # ATR TRAILING STOP
 # ============================================================
-ENABLE_TRAILING_STOP = True
+ENABLE_TRAILING_STOP = False
 # Activate trailing stop after price rises by 2 initial ATR
 TRAILING_ACTIVATION_ATR = 2.0
 # Trailing distance based on latest confirmed ATR
