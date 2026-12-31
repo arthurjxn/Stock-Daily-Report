@@ -49,7 +49,16 @@ DD_THROTTLE_MULT = 0.50
 
 STOP_ATR = 2.5
 RECALC_STOP_ON_PYRAMID = True
-ENABLE_TRAILING_STOP = False
+
+# ============================================================
+# ATR TRAILING STOP
+# ============================================================
+ENABLE_TRAILING_STOP = True
+# Activate trailing stop after price rises by 2 initial ATR
+TRAILING_ACTIVATION_ATR = 2.0
+# Trailing distance based on latest confirmed ATR
+TRAILING_STOP_ATR = 2.5
+
 ENABLE_SCALE_OUT = False
 
 ENABLE_GAP_UP_PULLBACK = True
@@ -646,6 +655,54 @@ def recalc_stop_on_pyramid(current_stop, avg_cost, atr, stop_mult=STOP_ATR):
     cand = float(avg_cost) - float(stop_mult) * float(atr)
     return max(float(current_stop), cand)
 
+def update_trailing_stop(pos, bar, date=None):
+    """
+    Update trailing stop using completed daily bar.
+    Important:
+    - Today's high, close, and ATR are only confirmed at today's close.
+    - Updated stop becomes effective from next trading day.
+    - Stop can only move upward, never downward, and must not exceed today's close.
+    """
+    if not ENABLE_TRAILING_STOP:
+        return
+    high = bar.get("high", np.nan)
+    close = bar.get("close", np.nan)
+    atr = bar.get("atr", np.nan)
+    if not np.isfinite(high) or not np.isfinite(close) or not np.isfinite(atr):
+        return
+    if float(high) <= 0 or float(close) <= 0 or float(atr) <= 0:
+        return
+    entry_price = float(pos.get("entry_price", pos.get("avg_entry", 0.0)))
+    initial_atr = float(pos.get("initial_atr", 0.0))
+    if entry_price <= 0 or initial_atr <= 0:
+        return
+
+    previous_high = float(pos.get("highest_high_since_entry", entry_price))
+    highest_high = max(previous_high, float(high))
+    pos["highest_high_since_entry"] = highest_high
+
+    activation_price = entry_price + TRAILING_ACTIVATION_ATR * initial_atr
+    if highest_high < activation_price:
+        return
+
+    if not pos.get("trailing_active", False):
+        pos["trailing_activation_date"] = date
+    pos["trailing_active"] = True
+
+    candidate_stop = highest_high - TRAILING_STOP_ATR * float(atr)
+    # A newly calculated stop must not exceed today's close.
+    candidate_stop = min(candidate_stop, float(close))
+    previous_stop = float(pos["stop"])
+    new_stop = max(previous_stop, candidate_stop)
+    assert new_stop >= previous_stop - 1e-8, (
+        f"Trailing stop moved downward for {pos['ticker']}: {new_stop} < {previous_stop}"
+    )
+    if new_stop > previous_stop:
+        pos["stop"] = new_stop
+        pos["trailing_stop"] = new_stop
+        pos["stop_type"] = "TRAILING"
+        pos["trailing_stop_updated_date"] = date
+
 def calculate_position_size(equity, cash, entry_price, budget_pct=STRONG_INITIAL_BUDGET_PCT):
     exec_price = float(entry_price) * (1 + SLIPPAGE_BPS / 10000.0)
     target_budget = min(float(equity) * float(budget_pct), max(0.0, float(cash) - FEE_PER_SIDE_USD))
@@ -831,7 +888,7 @@ def evaluate_daily_decision(
     }
 
 # ============================================================
-# 6. BACKTEST ENGINE (V11.0-TIMING-FIX: P0.1 + P0.2)
+# 6. BACKTEST ENGINE (V11.0-TIMING-FIX + ATR TRAILING STOP)
 # ============================================================
 def scan_signals_frame(data, regime, vix, start, end, yearly_universe=None):
     start_ts, end_ts = pd.Timestamp(start), pd.Timestamp(end)
@@ -852,7 +909,6 @@ def scan_signals_frame(data, regime, vix, start, end, yearly_universe=None):
             if active_syms and symbol not in active_syms:
                 continue
 
-            # Signal generation: T close confirmed
             state = get_regime_at_close(regime, date)
             if state == "UNKNOWN":
                 continue
@@ -914,7 +970,8 @@ def run_backtest_engine(
 
     def close_position_tranche(
         pos, sell_shares, raw_price, date, day_regime, gap_pct, reason, action_label,
-        execution_type="OPEN", signal_date=None, signal_regime=None, pending_exit=False
+        execution_type="OPEN", signal_date=None, signal_regime=None, pending_exit=False,
+        stop_type=None, stop_price_at_execution=None
     ):
         nonlocal cash
         sell_shares = min(sell_shares, pos["shares"])
@@ -934,6 +991,8 @@ def run_backtest_engine(
         pos["realized_fees_usd"] += fees_usd
         pos["realized_net_pnl"] += net_pnl
         pos["exit_reasons"].append(reason)
+        if reason == "STOP" and stop_type is not None:
+            pos["stop_exit_types"].append(stop_type)
 
         fills.append({
             "position_id": pos["position_id"], "ticker": pos["ticker"], "signal": pos["signal"],
@@ -951,6 +1010,13 @@ def run_backtest_engine(
             "pending_exit": bool(pending_exit),
             "execution_raw_price": float(raw_price),
             "execution_price": float(exec_price),
+            # Trailing stop 审计字段
+            "stop_type": stop_type,
+            "stop_price_at_execution": stop_price_at_execution,
+            "trailing_active": bool(pos.get("trailing_active", False)),
+            "trailing_activation_date": pos.get("trailing_activation_date"),
+            "trailing_stop_updated_date": pos.get("trailing_stop_updated_date"),
+            "highest_high_since_entry": pos.get("highest_high_since_entry"),
         })
         pos["shares"] -= sell_shares
         pos["cost_basis_usd"] -= allocated_cost
@@ -963,6 +1029,11 @@ def run_backtest_engine(
             else "SELL_SIGNAL" if "SELL_SIGNAL" in pos["exit_reasons"]
             else pos["exit_reasons"][-1] if pos["exit_reasons"] else "END_OF_TEST"
         )
+        stop_types = pos.get("stop_exit_types") or []
+        primary_stop_type = (
+            "TRAILING" if "TRAILING" in stop_types
+            else ("INITIAL" if "INITIAL" in stop_types else None)
+        )
         total_notional = pos["total_bought_usd"]
         ret_pct = (pos["realized_net_pnl"] / total_notional * 100.0) if total_notional > 0 else 0.0
         cycle_trades.append({
@@ -970,7 +1041,12 @@ def run_backtest_engine(
             "entry_date": pos["entry_date"], "exit_date": exit_date,
             "entry_regime": pos["entry_regime"], "exit_regime": exit_regime,
             "exit_gap_pct": exit_gap_pct, "exit_is_gap_5pct": abs(exit_gap_pct) >= 5.0,
-            "exit_reason": primary_reason, "tranches_bought": pos["tranches_bought"],
+            "exit_reason": primary_reason, "stop_type": primary_stop_type,
+            "trailing_active_at_exit": bool(pos.get("trailing_active", False)),
+            "trailing_activation_date": pos.get("trailing_activation_date"),
+            "trailing_stop_updated_date": pos.get("trailing_stop_updated_date"),
+            "highest_high_since_entry": pos.get("highest_high_since_entry"),
+            "tranches_bought": pos["tranches_bought"],
             "pyramided": pos["tranches_bought"] > 1,
             "max_budget_pct_used": pos["max_budget_pct_used"],
             "total_bought_usd": total_notional, "gross_pnl_usd": pos["realized_gross_pnl"],
@@ -979,7 +1055,6 @@ def run_backtest_engine(
         })
 
     for date in all_dates:
-        # P0.1: Regime available strictly before today's open
         day_regime = get_regime_before_open(regime, date)
         close_regime = get_regime_at_close(regime, date)
         is_risk_off = day_regime == "RISK_OFF"
@@ -988,7 +1063,7 @@ def run_backtest_engine(
         yr_active = yearly_universe.get(int(date.year))
         still_open = []
 
-        # 1) Position management: Pending Exit (OPEN) -> Intraday STOP -> Detect MA50 signal (DEFER)
+        # 1) Position management: Pending Exit (OPEN) -> Gap STOP (OPEN) -> Intraday STOP -> Detect MA50 -> Trailing Stop Update
         for pos in open_positions:
             x = data[pos["ticker"]]
             if date not in x.index:
@@ -1010,27 +1085,47 @@ def run_backtest_engine(
                         pos, pos["shares"], bar_open, date, day_regime, gap_pct,
                         pending_reason, "EXIT",
                         execution_type="OPEN", signal_date=sig_date,
-                        signal_regime=sig_regime, pending_exit=True
+                        signal_regime=sig_regime, pending_exit=True,
+                        stop_type=None, stop_price_at_execution=None
                     )
                     finalize_cycle(pos, date, close_regime, gap_pct)
                     continue
+
+            stop_type_at_execution = pos.get("stop_type", "INITIAL")
+            stop_price_at_execution = float(pos["stop"])
+
+            if np.isfinite(bar_open) and bar_open > 0 and bar_open < float(pos["stop"]):
+                stop_raw_price = compute_gap_stop_raw_price(bar_open, pos["stop"])
+                close_position_tranche(
+                    pos, pos["shares"], stop_raw_price, date, day_regime, gap_pct,
+                    "STOP", "EXIT", execution_type="OPEN", pending_exit=False,
+                    stop_type=stop_type_at_execution,
+                    stop_price_at_execution=stop_price_at_execution
+                )
+                finalize_cycle(pos, date, close_regime, gap_pct)
+                continue
 
             if bar_low <= pos["stop"]:
                 stop_raw_price = compute_gap_stop_raw_price(bar["open"], pos["stop"])
                 close_position_tranche(
                     pos, pos["shares"], stop_raw_price, date, day_regime, gap_pct,
-                    "STOP", "EXIT", execution_type="INTRADAY", pending_exit=False
+                    "STOP", "EXIT", execution_type="INTRADAY", pending_exit=False,
+                    stop_type=stop_type_at_execution,
+                    stop_price_at_execution=stop_price_at_execution
                 )
                 finalize_cycle(pos, date, close_regime, gap_pct)
                 continue
 
             if pd.notna(bar["ma50"]) and is_sell_signal(bar):
-                pos["pending_exit_reason"] = "SELL_SIGNAL"
-                pos["pending_exit_signal_date"] = date
-                pos["pending_exit_signal_regime"] = close_regime
+                if pos.get("pending_exit_reason") is None:
+                    pos["pending_exit_reason"] = "SELL_SIGNAL"
+                    pos["pending_exit_signal_date"] = date
+                    pos["pending_exit_signal_regime"] = close_regime
                 still_open.append(pos)
                 continue
 
+            # Update trailing stop AFTER today's stop checks; effective from next trading day
+            update_trailing_stop(pos, bar, date)
             still_open.append(pos)
 
         open_positions = still_open
@@ -1149,6 +1244,12 @@ def run_backtest_engine(
                     "pending_exit": False,
                     "execution_raw_price": float(entry_raw),
                     "execution_price": float(entry),
+                    "stop_type": None,
+                    "stop_price_at_execution": None,
+                    "trailing_active": bool(pos.get("trailing_active", False)),
+                    "trailing_activation_date": pos.get("trailing_activation_date"),
+                    "trailing_stop_updated_date": pos.get("trailing_stop_updated_date"),
+                    "highest_high_since_entry": pos.get("highest_high_since_entry"),
                 })
 
         # 3) New entries（UNKNOWN 禁止建仓；RISK_OFF 硬拦截不建仓）
@@ -1211,9 +1312,17 @@ def run_backtest_engine(
             pos_seq += 1
             pos_id = f"POS-{pos_seq:05d}"
 
-            open_positions.append({
+            prev_row = x.loc[signal_date] if signal_date in x.index else bar
+            init_atr = float(prev_row["atr"]) if ("atr" in prev_row and pd.notna(prev_row["atr"]) and float(prev_row["atr"]) > 0) else atr
+
+            new_pos = {
                 "position_id": pos_id, "ticker": symbol, "signal": sig["signal"],
                 "entry_date": date, "entry_regime": day_regime, "shares": shares,
+                "entry_price": float(entry), "initial_atr": float(init_atr),
+                "highest_high_since_entry": float(entry),
+                "trailing_active": False, "trailing_stop": None, "stop_type": "INITIAL",
+                "trailing_activation_date": None, "trailing_stop_updated_date": None,
+                "stop_exit_types": [],
                 "cost_basis_usd": notional_usd, "total_bought_usd": notional_usd,
                 "budget_used_usd": notional_usd, "max_budget_pct_used": notional_usd / max(mtm, 1.0),
                 "entry_fees_usd": FEE_PER_SIDE_USD, "realized_gross_pnl": 0.0,
@@ -1223,7 +1332,11 @@ def run_backtest_engine(
                 "pending_exit_reason": None,
                 "pending_exit_signal_date": None,
                 "pending_exit_signal_regime": None,
-            })
+            }
+            open_positions.append(new_pos)
+            # Position entered at today's open; update trailing stop at today's close for T+1
+            update_trailing_stop(new_pos, bar, date)
+
             fills.append({
                 "position_id": pos_id, "ticker": symbol, "signal": sig["signal"],
                 "action": "ENTRY", "exit_reason": "", "date": date, "regime": day_regime,
@@ -1239,6 +1352,12 @@ def run_backtest_engine(
                 "pending_exit": False,
                 "execution_raw_price": float(entry_raw),
                 "execution_price": float(entry),
+                "stop_type": None,
+                "stop_price_at_execution": None,
+                "trailing_active": bool(new_pos.get("trailing_active", False)),
+                "trailing_activation_date": new_pos.get("trailing_activation_date"),
+                "trailing_stop_updated_date": new_pos.get("trailing_stop_updated_date"),
+                "highest_high_since_entry": new_pos.get("highest_high_since_entry"),
             })
 
     for pos in open_positions:
@@ -1254,7 +1373,8 @@ def run_backtest_engine(
         close_position_tranche(
             pos, sh_liq, float(last_bar["close"]), last_date,
             liq_regime, gap_pct, "END_OF_TEST", "EXIT",
-            execution_type="CLOSE", pending_exit=False
+            execution_type="CLOSE", pending_exit=False,
+            stop_type=None, stop_price_at_execution=None
         )
         finalize_cycle(pos, last_date, liq_regime, gap_pct)
         eot_rows.append({
@@ -1272,13 +1392,42 @@ def run_backtest_engine(
         equity_df.iloc[-1, equity_df.columns.get_loc("equity")] = cash
         equity_df.iloc[-1, equity_df.columns.get_loc("open_positions")] = 0
 
-    # V11.0 审计断言：SELL_SIGNAL 必须在信号日之后执行（排除 END_OF_TEST）
+    # V11.0 时间顺序与 Trailing Stop 审计断言
     if not fills_df.empty:
         sell_fills = fills_df[(fills_df["action"] == "EXIT") & (fills_df["exit_reason"] == "SELL_SIGNAL")]
         for _, row in sell_fills.iterrows():
             assert pd.notna(row["signal_date"]) and row["execution_date"] > row["signal_date"], (
                 f"Timing audit failed for {row['ticker']}: exec={row['execution_date']} <= sig={row['signal_date']}"
             )
+
+        trailing_fills = fills_df[
+            (fills_df["exit_reason"] == "STOP") & (fills_df["stop_type"] == "TRAILING")
+        ]
+        if not trailing_fills.empty:
+            assert trailing_fills["trailing_active"].all(), "Trailing stop executed while trailing_active is False"
+            assert trailing_fills["trailing_activation_date"].notna().all(), "Missing trailing_activation_date"
+            assert (trailing_fills["execution_date"] > trailing_fills["trailing_activation_date"]).all(), (
+                "Trailing stop executed on or before trailing_activation_date"
+            )
+            assert trailing_fills["trailing_stop_updated_date"].notna().all(), "Missing trailing_stop_updated_date"
+            assert (trailing_fills["execution_date"] > trailing_fills["trailing_stop_updated_date"]).all(), (
+                "Trailing stop executed on or before trailing_stop_updated_date"
+            )
+            for _, row in trailing_fills.iterrows():
+                assert row["execution_raw_price"] <= (float(row["stop_price_at_execution"]) + 1e-8), (
+                    f"Trailing stop raw price exceeded stop_price_at_execution for {row['ticker']}"
+                )
+
+        stop_fills = fills_df[(fills_df["action"] == "EXIT") & (fills_df["exit_reason"] == "STOP")]
+        if not stop_fills.empty:
+            assert stop_fills["stop_price_at_execution"].notna().all(), "Missing stop_price_at_execution"
+            assert (stop_fills["stop_price_at_execution"] > 0).all(), "Non-positive stop_price_at_execution"
+            assert stop_fills["execution_raw_price"].notna().all(), "Missing execution_raw_price"
+
+        sell_signal_fills = fills_df[fills_df["exit_reason"] == "SELL_SIGNAL"]
+        assert not (sell_signal_fills["stop_type"] == "TRAILING").any(), (
+            "SELL_SIGNAL fill wrongly tagged as TRAILING stop"
+        )
 
     total_net_pnl = float(trades_df["net_pnl"].sum()) if not trades_df.empty else 0.0
     cash_delta_sum = float(fills_df["cash_delta_usd"].sum()) if not fills_df.empty else 0.0
@@ -1298,6 +1447,28 @@ def run_backtest_engine(
         "reconciled": bool(portfolio_cash_diff < RECON_TOL),
     }
     return signals, fills_df, trades_df, equity_df, pd.DataFrame(eot_rows), recon
+
+def summarize_stop_types(trades_df, fills_df=None):
+    """Compare INITIAL vs TRAILING stop trades: count, avg win, avg loss, avg days, net PnL."""
+    if trades_df is None or trades_df.empty:
+        return pd.DataFrame(columns=["stop_type", "trades", "avg_win_usd", "avg_loss_usd", "avg_days", "net_pnl_usd"])
+    stop_trades = trades_df[trades_df["exit_reason"] == "STOP"].copy()
+    if stop_trades.empty:
+        return pd.DataFrame(columns=["stop_type", "trades", "avg_win_usd", "avg_loss_usd", "avg_days", "net_pnl_usd"])
+    rows = []
+    for st in ("INITIAL", "TRAILING"):
+        g = stop_trades[stop_trades["stop_type"] == st]
+        wins = g.loc[g["net_pnl"] > 0, "net_pnl"]
+        losses = g.loc[g["net_pnl"] <= 0, "net_pnl"]
+        rows.append({
+            "stop_type": st,
+            "trades": int(len(g)),
+            "avg_win_usd": float(wins.mean()) if len(wins) else np.nan,
+            "avg_loss_usd": float(losses.mean()) if len(losses) else np.nan,
+            "avg_days": float(g["days"].mean()) if len(g) else np.nan,
+            "net_pnl_usd": float(g["net_pnl"].sum()) if len(g) else 0.0,
+        })
+    return pd.DataFrame(rows)
 
 def summarize_trades(group, min_notional=MIN_TRADE_NOTIONAL_FOR_STATS):
     if min_notional is not None and "total_bought_usd" in group.columns:
