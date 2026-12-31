@@ -556,16 +556,20 @@ def make_regime(proxy_df):
     return state
 
 def get_regime_at_close(regime, date):
-    if regime is None or regime.empty:
+    """Regime confirmed using today's closing data (for T+1 open signals & reporting)."""
+    if regime is None or len(regime) == 0:
         return "UNKNOWN"
-    prior = regime.loc[regime.index <= pd.Timestamp(date).normalize()]
-    return prior.iloc[-1] if not prior.empty else "UNKNOWN"
+    s = regime.sort_index()
+    prior = s.loc[s.index <= pd.Timestamp(date).normalize()]
+    return str(prior.iloc[-1]) if not prior.empty else "UNKNOWN"
 
 def get_regime_before_open(regime, date):
-    if regime is None or regime.empty:
+    """Most recent regime confirmed strictly before today's open (P0.1)."""
+    if regime is None or len(regime) == 0:
         return "UNKNOWN"
-    prior = regime.loc[regime.index < pd.Timestamp(date).normalize()]
-    return prior.iloc[-1] if not prior.empty else "UNKNOWN"
+    s = regime.sort_index()
+    prior = s.loc[s.index < pd.Timestamp(date).normalize()]
+    return str(prior.iloc[-1]) if not prior.empty else "UNKNOWN"
 
 def get_regime_at(regime, date):
     return get_regime_at_close(regime, date)
@@ -827,7 +831,7 @@ def evaluate_daily_decision(
     }
 
 # ============================================================
-# 6. BACKTEST ENGINE (POINT-IN-TIME YEARLY UNIVERSE)
+# 6. BACKTEST ENGINE (V11.0-TIMING-FIX: P0.1 + P0.2)
 # ============================================================
 def scan_signals_frame(data, regime, vix, start, end, yearly_universe=None):
     start_ts, end_ts = pd.Timestamp(start), pd.Timestamp(end)
@@ -848,7 +852,8 @@ def scan_signals_frame(data, regime, vix, start, end, yearly_universe=None):
             if active_syms and symbol not in active_syms:
                 continue
 
-            state = get_regime_at(regime, date)
+            # Signal generation: T close confirmed
+            state = get_regime_at_close(regime, date)
             if state == "UNKNOWN":
                 continue
             prior_vix = vix.loc[vix.index <= date] if (vix is not None and not vix.empty) else pd.Series(dtype=float)
@@ -907,7 +912,10 @@ def run_backtest_engine(
             return 0.0
         return float(available.iloc[-1]["close"]) * pos["shares"]
 
-    def close_position_tranche(pos, sell_shares, raw_price, date, day_regime, gap_pct, reason, action_label):
+    def close_position_tranche(
+        pos, sell_shares, raw_price, date, day_regime, gap_pct, reason, action_label,
+        execution_type="OPEN", signal_date=None, signal_regime=None, pending_exit=False
+    ):
         nonlocal cash
         sell_shares = min(sell_shares, pos["shares"])
         if sell_shares <= 0:
@@ -933,7 +941,16 @@ def run_backtest_engine(
             "gap_pct": gap_pct, "shares": int(sell_shares), "price": float(exec_price), "avg_entry": float(avg_entry),
             "gross_pnl_usd": float(gross_pnl), "fees_usd": float(fees_usd), "net_pnl": float(net_pnl),
             "cash_delta_usd": float(cash_delta),
-            "return_pct": (net_pnl / allocated_cost * 100.0) if allocated_cost > 0 else 0.0
+            "return_pct": (net_pnl / allocated_cost * 100.0) if allocated_cost > 0 else 0.0,
+            # V11.0 审计字段
+            "signal_date": signal_date,
+            "execution_date": date,
+            "signal_regime": signal_regime if signal_regime is not None else day_regime,
+            "execution_regime": day_regime,
+            "execution_type": execution_type,
+            "pending_exit": bool(pending_exit),
+            "execution_raw_price": float(raw_price),
+            "execution_price": float(exec_price),
         })
         pos["shares"] -= sell_shares
         pos["cost_basis_usd"] -= allocated_cost
@@ -962,12 +979,16 @@ def run_backtest_engine(
         })
 
     for date in all_dates:
-        day_regime = get_regime_at(regime, date)
+        # P0.1: Regime available strictly before today's open
+        day_regime = get_regime_before_open(regime, date)
+        close_regime = get_regime_at_close(regime, date)
         is_risk_off = day_regime == "RISK_OFF"
+        allow_new_entries = day_regime != "UNKNOWN"
+        allow_pyramids = day_regime != "UNKNOWN"
         yr_active = yearly_universe.get(int(date.year))
         still_open = []
 
-        # 1) Exits remain active regardless of whether the ticker left this year's index snapshot
+        # 1) Position management: Pending Exit (OPEN) -> Intraday STOP -> Detect MA50 signal (DEFER)
         for pos in open_positions:
             x = data[pos["ticker"]]
             if date not in x.index:
@@ -976,23 +997,38 @@ def run_backtest_engine(
 
             bar = x.loc[date]
             pos["days"] += 1
+            bar_open = float(bar["open"])
             bar_low = float(bar["low"])
-            bar_close = float(bar["close"])
             gap_pct = float(bar["gap_pct"]) if pd.notna(bar["gap_pct"]) else 0.0
+
+            pending_reason = pos.get("pending_exit_reason")
+            if pending_reason is not None:
+                if np.isfinite(bar_open) and bar_open > 0:
+                    sig_date = pos.get("pending_exit_signal_date")
+                    sig_regime = pos.get("pending_exit_signal_regime")
+                    close_position_tranche(
+                        pos, pos["shares"], bar_open, date, day_regime, gap_pct,
+                        pending_reason, "EXIT",
+                        execution_type="OPEN", signal_date=sig_date,
+                        signal_regime=sig_regime, pending_exit=True
+                    )
+                    finalize_cycle(pos, date, close_regime, gap_pct)
+                    continue
 
             if bar_low <= pos["stop"]:
                 stop_raw_price = compute_gap_stop_raw_price(bar["open"], pos["stop"])
                 close_position_tranche(
-                    pos, pos["shares"], stop_raw_price, date, day_regime, gap_pct, "STOP", "EXIT"
+                    pos, pos["shares"], stop_raw_price, date, day_regime, gap_pct,
+                    "STOP", "EXIT", execution_type="INTRADAY", pending_exit=False
                 )
-                finalize_cycle(pos, date, day_regime, gap_pct)
+                finalize_cycle(pos, date, close_regime, gap_pct)
                 continue
 
             if pd.notna(bar["ma50"]) and is_sell_signal(bar):
-                close_position_tranche(
-                    pos, pos["shares"], bar_close, date, day_regime, gap_pct, "SELL_SIGNAL", "EXIT"
-                )
-                finalize_cycle(pos, date, day_regime, gap_pct)
+                pos["pending_exit_reason"] = "SELL_SIGNAL"
+                pos["pending_exit_signal_date"] = date
+                pos["pending_exit_signal_regime"] = close_regime
+                still_open.append(pos)
                 continue
 
             still_open.append(pos)
@@ -1004,9 +1040,11 @@ def run_backtest_engine(
         dd_mult = DD_THROTTLE_MULT if (ENABLE_DD_THROTTLE and dd_pct <= DD_THROTTLE_TRIGGER_PCT) else 1.0
         equity_rows.append({"date": date, "equity": mtm, "cash": cash, "open_positions": len(open_positions)})
 
-        # 2) Pyramiding（RISK_OFF 仅允许高浮盈 + 强趋势确认 + 更严仓位/批数上限）
-        if ENABLE_PYRAMIDING:
+        # 2) Pyramiding（UNKNOWN 禁止加仓；RISK_OFF 仅允许高浮盈 + 强趋势确认 + 更严仓位/批数上限）
+        if ENABLE_PYRAMIDING and allow_pyramids:
             for pos in open_positions:
+                if pos.get("pending_exit_reason") is not None:
+                    continue
                 if pos["tranches_bought"] >= (1 + PYRAMID_MAX_ADDS):
                     continue
                 symbol = pos["ticker"]
@@ -1102,11 +1140,19 @@ def run_backtest_engine(
                     "gap_pct": float(bar["gap_pct"]) if pd.notna(bar["gap_pct"]) else 0.0,
                     "shares": int(shares_add), "price": float(entry), "avg_entry": float(pos["cost_basis_usd"] / pos["shares"]),
                     "gross_pnl_usd": 0.0, "fees_usd": float(FEE_PER_SIDE_USD), "net_pnl": float(-FEE_PER_SIDE_USD),
-                    "cash_delta_usd": float(cash_delta), "return_pct": 0.0
+                    "cash_delta_usd": float(cash_delta), "return_pct": 0.0,
+                    "signal_date": prev_dates[-1] if sig is not None else None,
+                    "execution_date": date,
+                    "signal_regime": str(sig["regime"]) if sig is not None else close_regime,
+                    "execution_regime": day_regime,
+                    "execution_type": "OPEN",
+                    "pending_exit": False,
+                    "execution_raw_price": float(entry_raw),
+                    "execution_price": float(entry),
                 })
 
-        # 3) New entries（恢复 MAX_OPEN_POSITIONS 上限；RISK_OFF 硬拦截不建仓）
-        if is_risk_off and not ENABLE_RISK_OFF_PROBE:
+        # 3) New entries（UNKNOWN 禁止建仓；RISK_OFF 硬拦截不建仓）
+        if (not allow_new_entries) or (is_risk_off and not ENABLE_RISK_OFF_PROBE):
             continue
 
         candidates = []
@@ -1173,7 +1219,10 @@ def run_backtest_engine(
                 "entry_fees_usd": FEE_PER_SIDE_USD, "realized_gross_pnl": 0.0,
                 "realized_fees_usd": 0.0, "realized_net_pnl": 0.0, "exit_reasons": [],
                 "stop": entry - stop_mult * atr, "atr_signal": atr,
-                "days": 0, "last_add_day": 0, "tranches_bought": 1
+                "days": 0, "last_add_day": 0, "tranches_bought": 1,
+                "pending_exit_reason": None,
+                "pending_exit_signal_date": None,
+                "pending_exit_signal_regime": None,
             })
             fills.append({
                 "position_id": pos_id, "ticker": symbol, "signal": sig["signal"],
@@ -1181,7 +1230,15 @@ def run_backtest_engine(
                 "gap_pct": float(entry_gap_pct),
                 "shares": int(shares), "price": float(entry), "avg_entry": float(entry),
                 "gross_pnl_usd": 0.0, "fees_usd": float(FEE_PER_SIDE_USD), "net_pnl": float(-FEE_PER_SIDE_USD),
-                "cash_delta_usd": float(cash_delta), "return_pct": 0.0
+                "cash_delta_usd": float(cash_delta), "return_pct": 0.0,
+                "signal_date": signal_date,
+                "execution_date": date,
+                "signal_regime": str(sig["regime"]),
+                "execution_regime": day_regime,
+                "execution_type": "OPEN",
+                "pending_exit": False,
+                "execution_raw_price": float(entry_raw),
+                "execution_price": float(entry),
             })
 
     for pos in open_positions:
@@ -1193,11 +1250,13 @@ def run_backtest_engine(
         last_bar = available.iloc[-1]
         gap_pct = float(last_bar["gap_pct"]) if pd.notna(last_bar["gap_pct"]) else 0.0
         sh_liq = pos["shares"]
+        liq_regime = get_regime_at_close(regime, last_date)
         close_position_tranche(
             pos, sh_liq, float(last_bar["close"]), last_date,
-            get_regime_at(regime, last_date), gap_pct, "END_OF_TEST", "EXIT"
+            liq_regime, gap_pct, "END_OF_TEST", "EXIT",
+            execution_type="CLOSE", pending_exit=False
         )
-        finalize_cycle(pos, last_date, get_regime_at(regime, last_date), gap_pct)
+        finalize_cycle(pos, last_date, liq_regime, gap_pct)
         eot_rows.append({
             "position_id": pos["position_id"], "ticker": pos["ticker"],
             "liquidation_date": last_date, "shares": sh_liq,
@@ -1212,6 +1271,14 @@ def run_backtest_engine(
         equity_df.iloc[-1, equity_df.columns.get_loc("cash")] = cash
         equity_df.iloc[-1, equity_df.columns.get_loc("equity")] = cash
         equity_df.iloc[-1, equity_df.columns.get_loc("open_positions")] = 0
+
+    # V11.0 审计断言：SELL_SIGNAL 必须在信号日之后执行（排除 END_OF_TEST）
+    if not fills_df.empty:
+        sell_fills = fills_df[(fills_df["action"] == "EXIT") & (fills_df["exit_reason"] == "SELL_SIGNAL")]
+        for _, row in sell_fills.iterrows():
+            assert pd.notna(row["signal_date"]) and row["execution_date"] > row["signal_date"], (
+                f"Timing audit failed for {row['ticker']}: exec={row['execution_date']} <= sig={row['signal_date']}"
+            )
 
     total_net_pnl = float(trades_df["net_pnl"].sum()) if not trades_df.empty else 0.0
     cash_delta_sum = float(fills_df["cash_delta_usd"].sum()) if not fills_df.empty else 0.0
