@@ -20,6 +20,15 @@ STRONG_INITIAL_BUDGET_PCT = 0.60
 MAX_SYMBOL_BUDGET_PCT = 1.00
 DISABLE_POSITION_CAPS = True
 
+# RISK_OFF 分级仓位与趋势确认加仓参数
+ENABLE_RISK_OFF_PROBE = True
+RISK_OFF_VIX_CAP = 30.0
+RISK_OFF_INITIAL_BUDGET_PCT = 0.15
+RISK_OFF_PYRAMID_STEP_BUDGET_PCT = 0.15
+RISK_OFF_MAX_SYMBOL_BUDGET_PCT = 0.35
+RISK_OFF_STOP_ATR = 2.0
+RISK_OFF_REQUIRE_TREND_FOR_PYRAMID = True
+
 FEE_PER_SIDE_USD = 1.5
 SLIPPAGE_BPS = 10.0
 
@@ -58,7 +67,7 @@ BREAKOUT_MIN_ADV_USD = 10_000_000
 BREAKOUT_MIN_RVOL = 1.5
 BREAKOUT_MIN_ADX = 25.0
 BREAKOUT_MIN_CLOSE_POS = 0.70
-MAX_OPEN_POSITIONS = 10
+MAX_OPEN_POSITIONS = None
 
 PROXY_SYMBOL = "SPY"
 SIGNAL_EXCLUDED_FROM_POOL = {"SPY", "QQQ", "VOO", "DIA"}
@@ -561,6 +570,21 @@ def is_row_valid_for_signal(row):
     adv_usd = float(row["adv20"])
     return np.isfinite(adv_usd) and adv_usd >= MIN_ADV_USD
 
+def is_stock_trend_confirmed(row):
+    try:
+        close = float(row["close"])
+        ma50 = float(row["ma50"])
+        ma200 = float(row["ma200"])
+        pdi = float(row["pdi"])
+        mdi = float(row["mdi"])
+        adx = float(row["adx"])
+        ma50_up = bool(row["ma50_up"])
+    except Exception:
+        return False
+    if not all(np.isfinite(v) for v in (close, ma50, ma200, pdi, mdi, adx)):
+        return False
+    return (close > ma50) and ma50_up and (close >= ma200) and (pdi > mdi) and (adx >= BREAKOUT_MIN_ADX)
+
 def classify_buy_signal(symbol, z, regime_state, vix):
     if symbol in SIGNAL_EXCLUDED_FROM_POOL:
         return None
@@ -568,47 +592,53 @@ def classify_buy_signal(symbol, z, regime_state, vix):
         return None
     price = float(z["close"])
     adv_usd = float(z["adv20"])
-    panic = pd.notna(vix) and float(vix) >= 30
-    if regime_state == "RISK_OFF" or panic:
+    vix_f = float(vix) if pd.notna(vix) else np.nan
+    panic = np.isfinite(vix_f) and vix_f >= RISK_OFF_VIX_CAP
+    if panic:
         return None
-    if STRICT_UPTREND_ONLY and regime_state != "UPTREND":
+
+    is_risk_off = regime_state == "RISK_OFF"
+    if is_risk_off and not ENABLE_RISK_OFF_PROBE:
         return None
+    if STRICT_UPTREND_ONLY and regime_state != "UPTREND" and not is_risk_off:
+        return None
+
+    stop_mult = RISK_OFF_STOP_ATR if is_risk_off else STOP_ATR
+    size_mult = RISK_OFF_INITIAL_BUDGET_PCT / STRONG_INITIAL_BUDGET_PCT if is_risk_off else 1.0
+
     if ENABLE_GAP_UP_PULLBACK and bool(z["gap_up_pullback"]):
-        return ("GAP_UP_PULLBACK", STOP_ATR, 1.0, True)
+        return ("GAP_UP_PULLBACK", stop_mult, size_mult, True)
     if float(z["atr_pct"]) > MAX_ATR_PCT_NON_DEFENSIVE and symbol not in DEFENSIVE:
         return None
-    trend_ok = bool(z["ma50_up"]) and price >= float(z["ma200"])
-    di_up = float(z["pdi"]) > float(z["mdi"])
+    trend_ok = is_stock_trend_confirmed(z)
     if (
         adv_usd >= BREAKOUT_MIN_ADV_USD
-        and price > float(z["ma50"])
         and price > float(z["high20"])
         and trend_ok
-        and di_up
         and float(z["rvol"]) >= BREAKOUT_MIN_RVOL
         and BREAKOUT_MIN_ADX <= float(z["adx"]) <= 45.0
         and bool(z["adx_up"])
         and float(z["rsi"]) <= 68.0
         and float(z["close_pos"]) >= BREAKOUT_MIN_CLOSE_POS
     ):
-        return ("BREAKOUT WATCH", STOP_ATR, 1.0, True)
+        return ("BREAKOUT WATCH", stop_mult, size_mult, True)
     return None
 
 def is_sell_signal(z):
     return pd.notna(z["ma50"]) and (float(z["close"]) < float(z["ma50"])) and (not bool(z["ma50_up"]))
 
-def calculate_initial_stop(entry_price, atr):
-    return float(entry_price) - STOP_ATR * float(atr)
+def calculate_initial_stop(entry_price, atr, stop_mult=STOP_ATR):
+    return float(entry_price) - float(stop_mult) * float(atr)
 
-def recalc_stop_on_pyramid(current_stop, avg_cost, atr):
+def recalc_stop_on_pyramid(current_stop, avg_cost, atr, stop_mult=STOP_ATR):
     if not RECALC_STOP_ON_PYRAMID:
         return float(current_stop)
-    cand = float(avg_cost) - STOP_ATR * float(atr)
+    cand = float(avg_cost) - float(stop_mult) * float(atr)
     return max(float(current_stop), cand)
 
-def calculate_position_size(equity, cash, entry_price):
+def calculate_position_size(equity, cash, entry_price, budget_pct=STRONG_INITIAL_BUDGET_PCT):
     exec_price = float(entry_price) * (1 + SLIPPAGE_BPS / 10000.0)
-    target_budget = min(float(equity) * STRONG_INITIAL_BUDGET_PCT, max(0.0, float(cash) - FEE_PER_SIDE_USD))
+    target_budget = min(float(equity) * float(budget_pct), max(0.0, float(cash) - FEE_PER_SIDE_USD))
     shares = int(target_budget // exec_price)
     return shares, exec_price
 
@@ -640,16 +670,22 @@ def evaluate_entry_gap_guard(bar_open, prev_close):
 
 def evaluate_pyramid_add(
     pos, sig, bar_open=None, equity=None, cash=None, day_regime=None,
-    current_date=None, trading_calendar=None
+    current_date=None, trading_calendar=None, row=None
 ):
     if not ENABLE_PYRAMIDING:
         return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "PYRAMIDING_DISABLED"}
-    if day_regime == "RISK_OFF":
-        return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "REGIME_RISK_OFF"}
     if int(pos.get("tranches_bought", 1)) >= (1 + PYRAMID_MAX_ADDS):
         return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "MAX_ADDS_REACHED"}
     if not sig or not sig.get("signal"):
         return {"status": "BLOCKED", "shares": 0, "exec_price": 0.0, "new_stop": None, "reason": "NO_TECH_BUY_SIGNAL"}
+
+    is_risk_off = day_regime == "RISK_OFF"
+    if is_risk_off and RISK_OFF_REQUIRE_TREND_FOR_PYRAMID:
+        if row is None or not is_stock_trend_confirmed(row):
+            return {
+                "status": "BLOCKED", "shares": 0, "exec_price": 0.0,
+                "new_stop": None, "reason": "RISK_OFF_STOCK_TREND_NOT_CONFIRMED"
+            }
 
     avg_entry = _finite_float_or_none(pos.get("cost"))
     if avg_entry is None and float(pos.get("shares", 0) or 0) > 0 and pos.get("cost_basis_usd") is not None:
@@ -686,13 +722,15 @@ def evaluate_pyramid_add(
 
     cur_stop = _finite_float_or_none(pos.get("stop"))
     atr_new = _finite_float_or_none(sig.get("atr"))
+    stop_mult = RISK_OFF_STOP_ATR if is_risk_off else STOP_ATR
     new_stop = None
     if cur_stop is not None and avg_entry is not None and atr_new is not None and atr_new > 0:
-        new_stop = recalc_stop_on_pyramid(cur_stop, avg_entry, atr_new)
+        new_stop = recalc_stop_on_pyramid(cur_stop, avg_entry, atr_new, stop_mult=stop_mult)
 
     return {
         "status": "ELIGIBLE", "shares": 0, "exec_price": 0.0,
-        "new_stop": new_stop, "reason": f"TECH_SIGNAL_{sig['signal']}_ATR_OK"
+        "new_stop": new_stop,
+        "reason": f"{'RISK_OFF_TREND_CONFIRMED_' if is_risk_off else ''}TECH_SIGNAL_{sig['signal']}_ATR_OK"
     }
 
 def evaluate_daily_decision(
@@ -711,12 +749,14 @@ def evaluate_daily_decision(
         if buy_sig:
             return {
                 "ticker": symbol, "action": "NEW_BUY_CANDIDATE", "signal": buy_sig[0],
-                "strong_signal": bool(buy_sig[3]), "stop_status": "NOT_OPEN",
-                "close_based_ref_stop": close_ref_stop, "reason": f"触发 {buy_sig[0]}"
+                "strong_signal": bool(buy_sig[3]), "size_mult": float(buy_sig[2]),
+                "stop_status": "NOT_OPEN", "close_based_ref_stop": close_ref_stop,
+                "reason": f"触发 {buy_sig[0]} (仓位系数 {float(buy_sig[2]):.2f})"
             }
         return {
             "ticker": symbol, "action": "NONE", "signal": None, "strong_signal": False,
-            "stop_status": "NOT_OPEN", "close_based_ref_stop": close_ref_stop, "reason": ""
+            "size_mult": 0.0, "stop_status": "NOT_OPEN", "close_based_ref_stop": close_ref_stop,
+            "reason": ""
         }
 
     stop_confirmed = holding_state.get("stop")
@@ -724,17 +764,17 @@ def evaluate_daily_decision(
     if stop_confirmed is not None and low <= float(stop_confirmed):
         return {
             "ticker": symbol, "action": "EXIT_STOP", "signal": None, "strong_signal": False,
-            "stop_status": stop_status, "close_based_ref_stop": close_ref_stop,
+            "size_mult": 0.0, "stop_status": stop_status, "close_based_ref_stop": close_ref_stop,
             "reason": f"盘中低点 {low:.2f} <= 已确认止损 {float(stop_confirmed):.2f}"
         }
     if sell_sig:
         return {
             "ticker": symbol, "action": "EXIT_SELL_SIGNAL", "signal": None, "strong_signal": False,
-            "stop_status": stop_status, "close_based_ref_stop": close_ref_stop,
+            "size_mult": 0.0, "stop_status": stop_status, "close_based_ref_stop": close_ref_stop,
             "reason": "收盘 < MA50 且 MA50 拐头向下（优先于加仓）"
         }
 
-    if buy_sig:
+    if buy_sig or (regime_state == "RISK_OFF" and is_stock_trend_confirmed(row)):
         acct = account_state or {}
         pos_view = {
             "shares": holding_state["qty"],
@@ -747,21 +787,24 @@ def evaluate_daily_decision(
             "stop": stop_confirmed,
             "last_add_date": holding_state.get("last_add_date"),
         }
+        sig_name = buy_sig[0] if buy_sig else "TREND_CONFIRMED"
         pyr = evaluate_pyramid_add(
-            pos_view, {"signal": buy_sig[0], "atr": atr, "close": c},
+            pos_view, {"signal": sig_name, "atr": atr, "close": c},
             bar_open=acct.get("bar_open"), equity=acct.get("equity"),
             cash=acct.get("cash"), day_regime=regime_state,
-            current_date=current_date, trading_calendar=trading_calendar
+            current_date=current_date, trading_calendar=trading_calendar, row=row
         )
         return {
-            "ticker": symbol, "action": f"PYRAMID_{pyr['status']}", "signal": buy_sig[0],
-            "strong_signal": bool(buy_sig[3]), "stop_status": stop_status,
-            "close_based_ref_stop": close_ref_stop, "reason": pyr["reason"]
+            "ticker": symbol, "action": f"PYRAMID_{pyr['status']}", "signal": sig_name,
+            "strong_signal": bool(buy_sig[3]) if buy_sig else False,
+            "size_mult": float(buy_sig[2]) if buy_sig else 0.0,
+            "stop_status": stop_status, "close_based_ref_stop": close_ref_stop,
+            "reason": pyr["reason"]
         }
 
     return {
         "ticker": symbol, "action": "HOLD", "signal": None, "strong_signal": False,
-        "stop_status": stop_status, "close_based_ref_stop": close_ref_stop,
+        "size_mult": 0.0, "stop_status": stop_status, "close_based_ref_stop": close_ref_stop,
         "reason": "未触发止损/MA50卖出或加仓条件"
     }
 
@@ -803,7 +846,8 @@ def scan_signals_frame(data, regime, vix, start, end, yearly_universe=None):
                     "atr": float(row["atr"]), "atr_pct": float(row["atr_pct"]),
                     "rsi": float(row["rsi"]), "adx": float(row["adx"]),
                     "rvol": float(row["rvol"]), "close_pos": float(row["close_pos"]),
-                    "regime": state, "qty_factor": float(sig[2]), "adv_usd": float(row["adv20"])
+                    "regime": state, "qty_factor": float(sig[2]),
+                    "stop_atr": float(sig[1]), "adv_usd": float(row["adv20"])
                 })
     df = pd.DataFrame(rows)
     if not df.empty:
@@ -901,6 +945,7 @@ def run_backtest_engine(
 
     for date in all_dates:
         day_regime = get_regime_at(regime, date)
+        is_risk_off = day_regime == "RISK_OFF"
         yr_active = yearly_universe.get(int(date.year))
         still_open = []
 
@@ -941,8 +986,8 @@ def run_backtest_engine(
         dd_mult = DD_THROTTLE_MULT if (ENABLE_DD_THROTTLE and dd_pct <= DD_THROTTLE_TRIGGER_PCT) else 1.0
         equity_rows.append({"date": date, "equity": mtm, "cash": cash, "open_positions": len(open_positions)})
 
-        # 2) Pyramiding (gated by active yearly universe)
-        if ENABLE_PYRAMIDING and day_regime != "RISK_OFF":
+        # 2) Pyramiding (RISK_OFF 下需个股趋势确认且受更严仓位上限约束)
+        if ENABLE_PYRAMIDING:
             for pos in open_positions:
                 if pos["tranches_bought"] >= (1 + PYRAMID_MAX_ADDS):
                     continue
@@ -955,31 +1000,48 @@ def run_backtest_engine(
                 prev_dates = x.index[x.index < date]
                 if len(prev_dates) == 0:
                     continue
+
+                bar = x.loc[date]
+                prev_row = x.loc[prev_dates[-1]]
                 sig = signal_map.get((symbol, prev_dates[-1]))
-                if sig is None or not bool(sig["strong_signal"]):
-                    continue
+
+                if is_risk_off:
+                    if RISK_OFF_REQUIRE_TREND_FOR_PYRAMID and not is_stock_trend_confirmed(prev_row):
+                        continue
+                    sig_name = sig["signal"] if sig is not None else "TREND_CONFIRMED"
+                    atr = float(sig["atr"]) if sig is not None else float(prev_row["atr"])
+                    max_sym_pct = RISK_OFF_MAX_SYMBOL_BUDGET_PCT
+                    step_pct = RISK_OFF_PYRAMID_STEP_BUDGET_PCT
+                    stop_mult = RISK_OFF_STOP_ATR
+                else:
+                    if sig is None or not bool(sig["strong_signal"]):
+                        continue
+                    sig_name = sig["signal"]
+                    atr = float(sig["atr"])
+                    max_sym_pct = MAX_SYMBOL_BUDGET_PCT
+                    step_pct = PYRAMID_STEP_BUDGET_PCT
+                    stop_mult = STOP_ATR
+
                 if (pos["days"] - pos["last_add_day"]) < PYRAMID_MIN_DAYS_GAP:
                     continue
 
-                bar = x.loc[date]
                 avg_entry = pos["cost_basis_usd"] / max(pos["shares"], 1)
-                needs_profit_check = (sig["signal"] != "GAP_UP_PULLBACK") or PYRAMID_REQUIRE_PROFIT_FOR_GUP
+                needs_profit_check = (sig_name != "GAP_UP_PULLBACK") or PYRAMID_REQUIRE_PROFIT_FOR_GUP
                 if needs_profit_check and (
                     float(bar["open"]) < avg_entry + PYRAMID_MIN_PROFIT_ATR * pos["atr_signal"]
                 ):
                     continue
 
-                remaining_budget = (mtm * MAX_SYMBOL_BUDGET_PCT) - pos["budget_used_usd"]
+                remaining_budget = (mtm * max_sym_pct) - pos["budget_used_usd"]
                 if remaining_budget <= 0:
                     continue
                 add_budget = min(
                     remaining_budget,
-                    mtm * PYRAMID_STEP_BUDGET_PCT * dd_mult,
+                    mtm * step_pct * dd_mult,
                     max(0.0, cash - FEE_PER_SIDE_USD)
                 )
 
                 entry_raw = float(bar["open"])
-                atr = float(sig["atr"])
                 if not np.isfinite(entry_raw) or entry_raw <= 0 or not np.isfinite(atr) or atr <= 0:
                     continue
                 entry = entry_raw * (1 + SLIPPAGE_BPS / 10000.0)
@@ -1003,12 +1065,12 @@ def run_backtest_engine(
                 pos["max_budget_pct_used"] = max(pos["max_budget_pct_used"], pos["budget_used_usd"] / max(mtm, 1.0))
 
                 if RECALC_STOP_ON_PYRAMID:
-                    recalc_stop = (pos["cost_basis_usd"] / pos["shares"]) - STOP_ATR * atr
+                    recalc_stop = (pos["cost_basis_usd"] / pos["shares"]) - stop_mult * atr
                     if recalc_stop > pos["stop"]:
                         pos["stop"] = recalc_stop
 
                 fills.append({
-                    "position_id": pos["position_id"], "ticker": symbol, "signal": sig["signal"],
+                    "position_id": pos["position_id"], "ticker": symbol, "signal": sig_name,
                     "action": "PYRAMID", "exit_reason": "", "date": date, "regime": day_regime,
                     "gap_pct": float(bar["gap_pct"]) if pd.notna(bar["gap_pct"]) else 0.0,
                     "shares": int(shares_add), "price": float(entry), "avg_entry": float(pos["cost_basis_usd"] / pos["shares"]),
@@ -1016,7 +1078,7 @@ def run_backtest_engine(
                     "cash_delta_usd": float(cash_delta), "return_pct": 0.0
                 })
 
-        # 3) New entries (gated by active yearly universe)
+        # 3) New entries (取消 MAX_OPEN_POSITIONS 限制；RISK_OFF 强信号按小仓位试探)
         candidates = []
         for symbol, x in data.items():
             if yr_active and symbol not in yr_active:
@@ -1036,7 +1098,9 @@ def run_backtest_engine(
         candidates.sort(key=lambda z: (z[0], z[1], z[2]))
 
         for _, _, symbol, x, signal_date, sig in candidates:
-            if len(open_positions) >= MAX_OPEN_POSITIONS or cash <= FEE_PER_SIDE_USD:
+            if (not DISABLE_POSITION_CAPS) and (MAX_OPEN_POSITIONS is not None) and (len(open_positions) >= MAX_OPEN_POSITIONS):
+                break
+            if cash <= FEE_PER_SIDE_USD:
                 break
             bar = x.loc[date]
             entry_raw = float(bar["open"])
@@ -1050,8 +1114,18 @@ def run_backtest_engine(
                 continue
 
             entry = entry_raw * (1 + SLIPPAGE_BPS / 10000.0)
+            if is_risk_off:
+                base_budget = mtm * RISK_OFF_INITIAL_BUDGET_PCT
+                max_sym_budget = mtm * RISK_OFF_MAX_SYMBOL_BUDGET_PCT
+                stop_mult = float(sig.get("stop_atr", RISK_OFF_STOP_ATR))
+            else:
+                base_budget = mtm * STRONG_INITIAL_BUDGET_PCT * float(sig.get("qty_factor", 1.0))
+                max_sym_budget = mtm * MAX_SYMBOL_BUDGET_PCT
+                stop_mult = float(sig.get("stop_atr", STOP_ATR))
+
             target_budget = min(
-                mtm * STRONG_INITIAL_BUDGET_PCT * gap_mult * dd_mult,
+                base_budget * gap_mult * dd_mult,
+                max_sym_budget,
                 max(0.0, cash - FEE_PER_SIDE_USD)
             )
             shares = int(target_budget // entry)
@@ -1073,7 +1147,7 @@ def run_backtest_engine(
                 "budget_used_usd": notional_usd, "max_budget_pct_used": notional_usd / max(mtm, 1.0),
                 "entry_fees_usd": FEE_PER_SIDE_USD, "realized_gross_pnl": 0.0,
                 "realized_fees_usd": 0.0, "realized_net_pnl": 0.0, "exit_reasons": [],
-                "stop": entry - STOP_ATR * atr, "atr_signal": atr,
+                "stop": entry - stop_mult * atr, "atr_signal": atr,
                 "days": 0, "last_add_day": 0, "tranches_bought": 1
             })
             fills.append({
