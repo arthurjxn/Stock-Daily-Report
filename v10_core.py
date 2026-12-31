@@ -22,7 +22,7 @@ DISABLE_POSITION_CAPS = True
 
 # RISK_OFF 硬拦截与分级加仓参数（恢复新开仓拦截，仅保留高浮盈+强趋势确认加仓）
 ENABLE_RISK_OFF_PROBE = False
-RISK_OFF_VIX_CAP = 35.0
+RISK_OFF_VIX_CAP = 30
 RISK_OFF_INITIAL_BUDGET_PCT = 0.0
 ENABLE_RISK_OFF_PYRAMID = True
 RISK_OFF_PYRAMID_MIN_PNL_PCT = 8.0
@@ -583,13 +583,12 @@ def is_stock_trend_confirmed(row):
         ma200 = float(row["ma200"])
         pdi = float(row["pdi"])
         mdi = float(row["mdi"])
-        adx = float(row["adx"])
         ma50_up = bool(row["ma50_up"])
     except Exception:
         return False
-    if not all(np.isfinite(v) for v in (close, ma50, ma200, pdi, mdi, adx)):
+    if not all(np.isfinite(v) for v in (close, ma50, ma200, pdi, mdi)):
         return False
-    return (close > ma50) and ma50_up and (close >= ma200) and (pdi > mdi) and (adx >= RISK_OFF_PYRAMID_MIN_ADX)
+    return (close > ma50) and ma50_up and (close >= ma200) and (pdi > mdi)
 
 def classify_buy_signal(symbol, z, regime_state, vix):
     if symbol in SIGNAL_EXCLUDED_FROM_POOL:
