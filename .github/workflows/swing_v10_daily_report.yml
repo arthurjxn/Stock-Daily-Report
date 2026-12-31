@@ -298,12 +298,11 @@ jobs:
           ]
           rec_rows = []
           cash_left = max(0.0, available_cash)
-          slots_left = max(0, core.MAX_OPEN_POSITIONS - len(holdings))
-          if not c_df.empty and cash_left > core.FEE_PER_SIDE_USD and slots_left > 0:
+          if not c_df.empty and cash_left > core.FEE_PER_SIDE_USD:
               total_eq = total_mv + cash_left
               slip_mult = 1.0 + core.SLIPPAGE_BPS / 10000.0
               for _, r in c_df.sort_values(["signal", "adv_usd"], ascending=[True, False]).iterrows():
-                  if len(rec_rows) >= slots_left or cash_left <= core.FEE_PER_SIDE_USD:
+                  if cash_left <= core.FEE_PER_SIDE_USD:
                       break
                   px = float(r["close"])
                   if px <= 0:
@@ -396,7 +395,7 @@ jobs:
                   for _, x in c_df.iterrows()
               )
               cand_html = (
-                  f"<p style='color:#6b7280;font-size:13px;'>当前输入现金 ${available_cash:,.2f} 不足或仓位数已达上限，暂无可下单建议。</p>"
+                  f"<p style='color:#6b7280;font-size:13px;'>当前输入现金 ${available_cash:,.2f} 不足，暂无可下单建议。</p>"
                   "<table style='border-collapse:collapse;width:100%;font-size:13px;'>"
                   "<tr style='background:#f3f4f6;'><th>代码</th><th>信号</th><th>状态</th><th>说明</th></tr>"
                   f"{c_rows}</table>"
