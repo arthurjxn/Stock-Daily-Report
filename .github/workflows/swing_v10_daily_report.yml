@@ -16,7 +16,7 @@ on:
         required: false
         default: "false"
       cash_usd:
-        description: "Available cash (USD) to size new buy recommendations"
+        description: "Available cash (USD) for CSV/audit sizing (email entry recs ignore cash)"
         required: false
         default: "0"
   schedule:
@@ -65,6 +65,7 @@ jobs:
           import numpy as np
           import pandas as pd
           import v10_core as core
+          import email_entry_recommendations as entry_rec
 
           out = Path("daily_report_output")
           out.mkdir(parents=True, exist_ok=True)
@@ -223,9 +224,9 @@ jobs:
                   "raw_action": action, "history_status": h["history_status"],
               })
 
+          # 保留原有 CSV 诊断与审计输出
           cand_rows = []
           gate_counter = Counter()
-          near_misses = []
           for sym in signal_universe:
               if sym in holdings:
                   continue
@@ -277,12 +278,6 @@ jobs:
                       failed.append("close_pos")
                   for g in failed:
                       gate_counter[f"FAIL_{g}"] += 1
-                  if len(failed) <= 2:
-                      near_misses.append({
-                          "ticker": sym, "failed_gates": ",".join(failed),
-                          "adx": round(float(row["adx"]), 1), "rsi": round(float(row["rsi"]), 1),
-                          "rvol": round(float(row["rvol"]), 2),
-                      })
 
           h_df = pd.DataFrame(holdings_rows)
           c_df = pd.DataFrame(cand_rows, columns=["ticker", "date", "signal", "regime", "reason", "close", "atr", "adv_usd"])
@@ -331,12 +326,34 @@ jobs:
           vix_str = f"{vix_latest:.2f}" if np.isfinite(vix_latest) else "N/A"
           unaligned_count = sum(1 for r in holdings_rows if r["history_status"] != "COMPLETE")
 
+          # 纯技术面开仓候选（不计现金；SPY: RISK_OFF 时也展示，并在 remarks 附风险提示）
+          signal_pool_data = {
+              sym: df for sym, df in ind_map.items()
+              if (sym in signal_universe) and (sym not in holdings)
+          }
+          email_candidates = entry_rec.build_email_entry_candidates(
+              data=signal_pool_data,
+              regime=regime,
+              vix=vix_series,
+              as_of_date=data_date_str,
+              include_risk_off_technical=True,
+          )
+          pd.DataFrame(email_candidates).to_csv(out / "email_entry_candidates.csv", index=False)
+          entry_txt, entry_html = entry_rec.render_entry_only_email(
+              as_of_date=data_date_str,
+              candidates=email_candidates,
+              regime_actual=str(spy_regime),
+              vix_actual=vix_latest,
+          )
+
+          # 保留持仓建议归档 report.txt
           text_lines = [
               f"V10-SP500-DJIA-NDX 每日交易指引 ({data_date_str})",
               f"生成时间: {gen_sgt} | SPY: {spy_regime} | VIX: {vix_str} | 持仓市值: ${total_mv:,.2f} | 输入现金: ${available_cash:,.2f}",
-              f"持仓汇总: 卖出 {sell_count} | 可加仓 {pyr_ok_count} | 不动 {hold_count} | 新买点 {len(c_df)} | 建议下单 {len(rec_df)}",
+              f"持仓汇总: 卖出 {sell_count} | 可加仓 {pyr_ok_count} | 不动 {hold_count} | 纯技术面开仓候选 {len(email_candidates)}",
               f"缺止损: {missing_stop_count} | 数据错误: {len(errors)} | 日期未对齐持仓: {unaligned_count}",
               "",
+              "一、实际持仓操作指引",
           ]
           for r in holdings_rows:
               c_str = f"{r['close']:.2f}" if np.isfinite(r["close"]) else "N/A"
@@ -344,20 +361,12 @@ jobs:
               text_lines.append(
                   f"{r['ticker']} | {r['action_txt']} | {r['qty']} | {r['cost']:.3f} | {c_str} | {p_str} | {r['stop_txt']} | {r['tranches']} | {r['reason']}"
               )
-          if c_df.empty and diag_rows:
-              text_lines.append("")
-              text_lines.append("0 买点卡点统计: " + ", ".join(f"{x['gate']}={x['count']}" for x in diag_rows[:8]))
-          if not rec_df.empty:
-              text_lines.append("")
-              text_lines.append("现金仓位建议:")
-              for _, rr in rec_df.iterrows():
-                  text_lines.append(
-                      f"{rr['ticker']} | {rr['signal']} | {rr['shares']}股 | 约${rr['total_cost_usd']:,.2f} | 参考止损 {rr['ref_stop']}"
-                  )
+          text_lines.extend(["", "二、开仓推荐（不计现金）", entry_txt])
           text_body = "\n".join(text_lines)
           (out / "report.txt").write_text(text_body, encoding="utf-8")
           print(text_body)
 
+          # 持仓指引 HTML 表格
           table_rows_html = []
           for r in holdings_rows:
               c_str = f"{r['close']:.2f}" if np.isfinite(r["close"]) else "N/A"
@@ -383,47 +392,14 @@ jobs:
                   "</tr>"
               )
 
-          if c_df.empty:
-              diag_txt = ", ".join(f"{x['gate']}={x['count']}" for x in diag_rows[:8]) if diag_rows else "无"
-              cand_html = f"<p style='color:#6b7280;font-size:13px;'>无新买点（卡点统计：{html.escape(diag_txt)}）</p>"
-          elif rec_df.empty:
-              c_rows = "".join(
-                  f"<tr><td style='padding:6px;border:1px solid #d1d5db;'>{html.escape(x['ticker'])}</td>"
-                  f"<td style='padding:6px;border:1px solid #d1d5db;'>{html.escape(x['signal'])}</td>"
-                  f"<td style='padding:6px;border:1px solid #d1d5db;'>{html.escape(x['regime'])}</td>"
-                  f"<td style='padding:6px;border:1px solid #d1d5db;'>{html.escape(x['reason'])}</td></tr>"
-                  for _, x in c_df.iterrows()
-              )
-              cand_html = (
-                  f"<p style='color:#6b7280;font-size:13px;'>当前输入现金 ${available_cash:,.2f} 不足，暂无可下单建议。</p>"
-                  "<table style='border-collapse:collapse;width:100%;font-size:13px;'>"
-                  "<tr style='background:#f3f4f6;'><th>代码</th><th>信号</th><th>状态</th><th>说明</th></tr>"
-                  f"{c_rows}</table>"
-              )
-          else:
-              r_rows = "".join(
-                  f"<tr><td style='padding:6px;border:1px solid #d1d5db;'>{html.escape(str(x['ticker']))}</td>"
-                  f"<td style='padding:6px;border:1px solid #d1d5db;'>{html.escape(str(x['signal']))}</td>"
-                  f"<td style='padding:6px;border:1px solid #d1d5db;text-align:right;'>{x['ref_close']:.2f}</td>"
-                  f"<td style='padding:6px;border:1px solid #d1d5db;text-align:right;'>{x['shares']}</td>"
-                  f"<td style='padding:6px;border:1px solid #d1d5db;text-align:right;'>${x['total_cost_usd']:,.2f}</td>"
-                  f"<td style='padding:6px;border:1px solid #d1d5db;text-align:right;'>{x['ref_stop'] if x['ref_stop'] is not None else 'N/A'}</td></tr>"
-                  for _, x in rec_df.iterrows()
-              )
-              cand_html = (
-                  "<table style='border-collapse:collapse;width:100%;font-size:13px;'>"
-                  "<tr style='background:#f3f4f6;'><th>代码</th><th>信号</th><th>参考价</th><th>建议股数</th><th>预估占用</th><th>参考止损</th></tr>"
-                  f"{r_rows}</table>"
-              )
-
           html_body = f"""<!DOCTYPE html>
           <html><body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#111827;margin:0;padding:16px;">
             <h2 style="margin:0 0 8px 0;">V10-SP500-DJIA-NDX 每日交易指引 ({html.escape(data_date_str)})</h2>
             <p style="margin:4px 0;font-size:13px;color:#374151;">
-              生成时间: {html.escape(gen_sgt)} | SPY: <b>{html.escape(str(spy_regime))}</b> | VIX: <b>{html.escape(vix_str)}</b> | 持仓市值: <b>${total_mv:,.2f}</b> | 输入现金: <b>${available_cash:,.2f}</b>
+              生成时间: {html.escape(gen_sgt)} | SPY: <b>{html.escape(str(spy_regime))}</b> | VIX: <b>{html.escape(vix_str)}</b> | 持仓市值: <b>${total_mv:,.2f}</b>
             </p>
             <p style="margin:4px 0;font-size:13px;color:#374151;">
-              持仓汇总: 卖出 {sell_count} | 可加仓 {pyr_ok_count} | 不动 {hold_count} | 新买点 {len(c_df)} | 建议下单 {len(rec_df)}
+              持仓汇总: 卖出 {sell_count} | 可加仓 {pyr_ok_count} | 不动 {hold_count} | 纯技术面开仓候选 {len(email_candidates)}
             </p>
             <p style="margin:4px 0 14px 0;font-size:12px;color:#6b7280;">
               数据源: {html.escape(str(sources))} | 缺止损: {missing_stop_count} | 数据错误: {len(errors)} | 日期未对齐持仓: {unaligned_count}
@@ -450,8 +426,8 @@ jobs:
             <p style="margin:8px 0 14px 0;font-size:11px;color:#6b7280;">
               * 带星号为收盘参考止损（ATR×2.5），非券商确认止损；当前无建仓日期时跳过加仓触发。
             </p>
-            <h3 style="margin:12px 0 8px 0;">二、新买点候选</h3>
-            {cand_html}
+            <h3 style="margin:12px 0 8px 0;">二、开仓推荐（不计现金）</h3>
+            {entry_html}
           </body></html>"""
           (out / "report.html").write_text(html_body, encoding="utf-8")
 
@@ -467,7 +443,7 @@ jobs:
 
           recipients = [addr.strip() for addr in report_to.split(",") if addr.strip()]
           msg = MIMEMultipart("alternative")
-          msg["Subject"] = f"V10-SP500-DJIA-NDX 每日交易指引 ({data_date_str}) | 卖出:{sell_count} | 错:{len(errors)}"
+          msg["Subject"] = f"V10-SP500-DJIA-NDX 每日交易指引 ({data_date_str}) | 卖出:{sell_count} | 开仓:{len(email_candidates)} | 错:{len(errors)}"
           msg["From"] = gmail_user
           msg["To"] = ", ".join(recipients)
           msg.attach(MIMEText(text_body, "plain", "utf-8"))
